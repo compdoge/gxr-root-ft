@@ -34,6 +34,83 @@ kill_matching() {
   return 1
 }
 
+# Sample from outside the relay: a process blocked in the kernel or frozen by a
+# cgroup cannot write its own diagnostics until it resumes. Never print cmdline,
+# environment, cgroup paths, or /proc/<pid>/stack (which can contain addresses).
+relay_cpu_state() {
+  [ -r "/proc/$1/stat" ] || return 1
+  IFS= read -r statline < "/proc/$1/stat" || return 1
+  # stat field 2 (comm) is parenthesised; fields after its final ") " start at
+  # state (3), making utime/stime fields 12 and 13 of the remainder.
+  case "$statline" in *') '*) ;; *) return 1 ;; esac
+  set -- ${statline##*) }
+  [ "$#" -ge 13 ] || return 1
+  relay_state=$1
+  shift 11
+  case "$1:$2" in *[!0-9:]*|'') return 1 ;; esac
+  relay_ticks=$(($1 + $2))
+}
+
+relay_freezer_state() {
+  relay_freeze=unknown
+  [ -r "/proc/$1/cgroup" ] || return
+  while IFS=: read -r hierarchy controllers group; do
+    # Kernel-supplied paths are only used for bounded reads; never log a path.
+    case "$group" in /*) ;; *) continue ;; esac
+    case "$group" in *'..'*) continue ;; esac
+    case ",$controllers," in
+      *,freezer,*)
+        for base in /dev/freezer /sys/fs/cgroup/freezer; do
+          if [ -r "$base$group/freezer.state" ]; then
+            IFS= read -r relay_freeze < "$base$group/freezer.state" || relay_freeze=unknown
+            return
+          fi
+        done
+        ;;
+      ',,')
+        if [ -r "/sys/fs/cgroup$group/cgroup.events" ]; then
+          while read -r key value; do
+            if [ "$key" = frozen ]; then relay_freeze=$value; return; fi
+          done < "/sys/fs/cgroup$group/cgroup.events"
+        fi
+        ;;
+    esac
+  done < "/proc/$1/cgroup"
+}
+
+monitor_relay() {
+  relay_pid=$1
+  relay_cpu_state "$relay_pid" || return
+  last_ticks=$relay_ticks
+  still=0
+  reported=0
+  while sleep 2; do
+    relay_cpu_state "$relay_pid" || return
+    if [ "$relay_ticks" = "$last_ticks" ]; then
+      still=$((still + 1))
+      if [ "$still" -ge 2 ] && [ "$reported" -eq 0 ]; then
+        relay_freezer_state "$relay_pid"
+        case "$relay_freeze" in FROZEN|FREEZING|THAWED|0|1) ;; *) relay_freeze=unknown ;; esac
+        relay_wchan=unknown
+        if [ -r "/proc/$relay_pid/wchan" ]; then
+          IFS= read -r relay_wchan < "/proc/$relay_pid/wchan" || relay_wchan=unknown
+        fi
+        # wchan should be a symbol, not a raw kernel address or arbitrary text.
+        case "$relay_wchan" in ''|0x*|*[!a-zA-Z0-9_.-]*) relay_wchan=unknown ;; esac
+        echo "gxr-alvr: sample: wall_s=$(date +%s) relay pid=$relay_pid cpu_ticks_unchanged=${still}x2s state=$relay_state wchan=$relay_wchan freezer=$relay_freeze (not proof of a stall)"
+        reported=1
+      fi
+    else
+      if [ "$reported" -eq 1 ]; then
+        echo "gxr-alvr: sample: wall_s=$(date +%s) relay pid=$relay_pid cpu_ticks_resumed state=$relay_state"
+      fi
+      last_ticks=$relay_ticks
+      still=0
+      reported=0
+    fi
+  done
+}
+
 # --loop <bin> <relay args...>: this is the supervisor itself.
 if [ "$1" = "--loop" ]; then
   shift
@@ -41,9 +118,18 @@ if [ "$1" = "--loop" ]; then
   lock_fail=0
   while :; do
     started=$(date +%s)
-    "$@" </dev/null >>"$LOG" 2>&1
+    "$@" </dev/null >>"$LOG" 2>&1 &
+    relay_pid=$!
+    monitor_relay "$relay_pid" >>"$LOG" 2>&1 &
+    monitor_pid=$!
+    # wait preserves the relay's exit code; the sampler never restarts or
+    # signals the relay and is stopped before any supervisor retry.
+    wait "$relay_pid"
     rc=$?
+    kill "$monitor_pid" 2>/dev/null
+    wait "$monitor_pid" 2>/dev/null
     ran=$(( $(date +%s) - started ))
+    echo "gxr-alvr: relay exit timestamp wall_s=$(date +%s) pid=$relay_pid rc=$rc" >>"$LOG"
     if [ "$rc" = "5" ]; then
       holder=$(pidof gxr_alvr 2>/dev/null)
       if [ "$lock_fail" -lt "$LOCK_RETRY_MAX" ]; then
@@ -118,13 +204,14 @@ pidof gxr_alvr >/dev/null 2>&1 && { kill_matching -9 -x gxr_alvr; sleep 1; }
 
 # ---- fresh log per start; the previous run is kept as .1 for diagnosis ----
 [ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
+[ -f "$LOG.1" ] && chmod 644 "$LOG.1" 2>/dev/null
 # Keep the log readable by a non-root adb shell. The Manager's WebUI runs
 # service.sh/action.sh as root with a restrictive umask, so the file the shell
 # redirect below creates would otherwise come out root-only (0600) and could not
-# be pulled for diagnosis - while a boot-time start would have produced 0666.
-# Create it here with the mode everyone expects, before the redirect appends.
+# be pulled for diagnosis. Allow read access, but only root should write the
+# diagnostics. Create it here before the redirect appends.
 : >> "$LOG" 2>/dev/null
-chmod 666 "$LOG" 2>/dev/null
+chmod 644 "$LOG" 2>/dev/null
 
 # ---- start (EXTRA is a validated flag list, so word-splitting it is intended) ----
 set -- "$BIN" --port "$PORT" --state-dir "$MODDIR"

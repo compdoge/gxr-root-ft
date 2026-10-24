@@ -199,18 +199,49 @@ shipped users.)
 
 ## Logs
 
+**Before sharing an export:** logs are not anonymized. They can contain a PC's
+LAN IP, process IDs, app/cgroup names, firmware probe offsets, and diagnostics
+about the headset's scheduling and tracing state. `--verbose` also records
+time-series gaze, eyelid, and pupil measurements; do not share a verbose log
+publicly without the wearer's consent. There are no camera images in the relay
+log, but eye/face measurements are still sensitive. Review the file and redact
+IP addresses, identifying app or user paths, and anything else you do not want
+to publish. WebUI **Export logs** copies the files as-is; it does not redact them.
+
 `/data/local/tmp/gxr_alvr.log` -- a **fresh file on every start** (the previous
 run is kept as `gxr_alvr.log.1`). The relay also logs `armed ...` / `auto target
 ...` at startup, and a **heartbeat** every 15 s written from its main loop, so a
 stall is visible even when nothing is arriving:
 
 ```
-gxr_alvr: hb t=<ms> ev=<probe events> tx=<datagrams> cmp=<frames computed> idle=<ms since last event> probes=<n>/5 base=<n>/5 on=<1|0> quiet=<n> verbose=<1|0> gaps=<n> hc=<ms>
+gxr_alvr: hb t=<monotonic ms> ev=<probe events> per=pten:<n>,dir:<n>,bs:<n>,jaw:<n>,tongue:<n> tx=<datagrams> cmp=<frames computed> idle=<ms since last event> probes=<n>/5 base=<n>/5 on=<1|0|-1> en=<5 characters> ring=<per-CPU KB>/<total KB> cpu=<ms>ms runq=<ms>ms maxgap=<ms>ms ln=<total>/<foreign>/<bad>/<clipped> lost=<notices>/<events> rd=<reads>/<bytes>/<errors> sw=<writes>/<max ms>ms quiet=<n> verbose=<1|0> gaps=<n> hc=<ms>
 ```
 
 `cmp` counts recomputes of the outgoing frame. Since v1.3.11 that should track
 `tx` (about 60/s at the default rate) rather than `ev`; before v1.3.11 it
 followed the ~15 Hz expression events.
+
+`per=` separates the five parsed probes, so a face-only dropout need not be
+mistaken for an idle relay. `ln=` counts assembled lines (including foreign,
+unparsed and clipped lines), while `lost=` counts the ring-loss notices and
+event totals reported by `trace_pipe`. A zero `lost=` does not exclude loss
+when the reader was stopped or the notices themselves were missed. `rd=` counts
+data reads, bytes, and hard read errors. `en=` gives per-event enable state in
+`pten,dir,bs,jaw,tongue` order;
+each character is `1`, `0`, or `?` if unreadable. `ring=` reads back the
+effective per-CPU and total trace-buffer sizes (`-1` means unknown); it does
+not prove there was no ring loss. `sw=` gives state-write count and maximum
+duration for the run. A write taking at least 50 ms also gets a separate
+rate-limited line, without its value or path.
+
+`cpu=` and `runq=` are the relay's CPU-time and runnable-wait deltas since the
+last heartbeat, read from `/proc/self/schedstat`. Either can be `-1` if the
+kernel does not provide usable counters; zero is not substituted for missing
+data. `maxgap=` is the longest interval between main-loop iterations in that
+heartbeat window. A separate supervisor samples process state and symbolic
+`wchan` every 2 seconds, and logs one candidate-stall line after two unchanged
+CPU-tick samples, plus a recovery line. Unchanged ticks alone do **not** prove
+a freezer pause; `freezer=unknown` means the cgroup state could not be read.
 
 `probes=` and `on=` are the **last health-check snapshot**, not a live read, and
 `hc=` is that snapshot's age in ms (normally at most 3000). Reading the tracefs
@@ -238,16 +269,16 @@ below.
 The first lines of a run also record **where the process came from**:
 
 ```
-gxr_alvr: process: pid=... ppid=... parent=sh chain=sh<sh<ksud<init cgroup=0::/... oom_score_adj=0
+gxr_alvr: process: pid=... ppid=... parent=sh chain=sh<sh<... cgroup=... oom_score_adj=0 t=<monotonic ms>
 ```
 
-`chain` is the parent chain (up to four ancestors, nearest first); the example
-is a boot start, where a Manager start instead shows the Manager app in place of
-`ksud`. `cgroup` is `/proc/self/cgroup`. A start from the Manager **Action**
-button or the WebUI normally shows the Manager app in that chain and an app
-cgroup; a boot start does not. Only those kernel identity fields are logged - no
-environment, no argv - the values are length-capped and stripped of control
-characters, and a failed read prints `unknown`.
+`chain` holds up to six comm-only ancestors, nearest first; it can still end
+before the Manager app is visible. `cgroup` joins the `/proc/self/cgroup`
+hierarchies with semicolons, bounded to 768 characters (`+` indicates a cut).
+The first v1.3.12 exports showed only the memory hierarchy and could not settle
+the freezer question. Neither parentage nor cgroup membership by itself proves
+that the process was frozen. No environment or command line is logged; failed
+reads print `unknown`.
 
 `idle` climbing while `ev` stands still means the device is not feeding us;
 `ev` still climbing but `tx` frozen would mean the transmit side is wedged; no

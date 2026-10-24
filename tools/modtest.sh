@@ -2,7 +2,8 @@
 # Offline harness for the module scripts and the sender's startup diagnostics.
 # No device involved.
 #   - supervise.sh: rc=137 must be terminal (no respawn); other rcs must retry;
-#     rc=5 must retry a bounded number of times and then stop with a reason.
+#     rc=5 must retry a bounded number of times and then stop with a reason;
+#     the external stall sampler must not change exit status or leak paths.
 #   - webui.sh pause/resume/exportlog/dilcal logic, with the Android paths sandboxed.
 #   - gxr_alvr.c: compiles with a host cc when one is available, keeps the
 #     heartbeat off unprotected tracefs reads, keeps the watchdog's long-gap
@@ -49,6 +50,24 @@ expect "rc=137 -> supervisor exits" "0" "$?"
 grep -q "rc=137 SIGKILL); not restarting" "$S/tmp/gxr_alvr.log" \
   && ok "rc=137 logged as terminal" || bad "rc=137 log line missing"
 expect "rc=137 respawned 0 times" "1" "$(grep -c 'about to die 137' "$S/tmp/gxr_alvr.log")"
+
+# A sleeping relay must be sampled from the supervisor without printing a
+# command line, cgroup path, or kernel address. Its exit code remains terminal.
+rm -f "$S/tmp/gxr_alvr.log"
+cat > "$S/bin/relaysleep137" <<'EOF'
+#!/usr/bin/env sh
+sleep 6
+exit 137
+EOF
+chmod +x "$S/bin/relaysleep137"
+sh "$S/supervise.sh" --loop "$S/bin/relaysleep137" >/dev/null 2>&1
+expect "sampled relay preserves rc=137" "0" "$?"
+grep -q 'cpu_ticks_unchanged=.*state=.*wchan=.*freezer=' "$S/tmp/gxr_alvr.log" \
+  && ok "supervisor captures bounded external stall context" || bad "supervisor stall sample missing"
+grep -q 'relay exit timestamp wall_s=.*rc=137' "$S/tmp/gxr_alvr.log" \
+  && ok "supervisor timestamps a relay exit" || bad "supervisor exit timestamp missing"
+grep -q '/proc/\|/data/adb/modules/' "$S/tmp/gxr_alvr.log" \
+  && bad "supervisor exported an internal path" || ok "supervisor sample omits internal paths"
 
 rm -f "$S/tmp/gxr_alvr.log"
 ( sh "$S/supervise.sh" --loop "$S/bin/relay1" >/dev/null 2>&1 ) &
@@ -312,7 +331,7 @@ else
       printf '%s' "$dline" | grep -q ' cgroup=' && ok "context diagnostic includes cgroup" || bad "no cgroup field"
       printf '%s' "$dline" | grep -q ' oom_score_adj=' && ok "context diagnostic includes oom_score_adj" || bad "no oom_score_adj field"
       dlen=$(printf '%s' "$dline" | wc -c | tr -d ' ')
-      if [ "$dlen" -le 300 ]; then ok "context diagnostic is bounded ($dlen bytes)"; else bad "context diagnostic is $dlen bytes"; fi
+      if [ "$dlen" -le 1200 ]; then ok "context diagnostic is bounded ($dlen bytes)"; else bad "context diagnostic is $dlen bytes"; fi
       printf '%s' "$dline" | grep -qiE 'token|secret|password|serial' \
         && bad "context diagnostic looks like it could leak a secret" \
         || ok "context diagnostic carries no secret-shaped fields"
@@ -416,8 +435,10 @@ else
     bad "tracked module binary does not embed $MPVER (stale build?)"
   fi
   for marker in "gxr_alvr: process:" "was not scheduled or was blocked" \
-                "could not read uprobe_events" "did not stick" \
-                "a required probe had disappeared" "automatic re-arm disabled"; do
+                 "could not read uprobe_events" "did not stick" \
+                 "a required probe had disappeared" "automatic re-arm disabled" \
+                 "per=pten:" "gxr_alvr: event enable read back:" \
+                 "gxr_alvr: schedstat available" "gxr_alvr: dilation state write took"; do
     if LC_ALL=C grep -aq "$marker" "$BIN"; then
       ok "module binary contains new code marker: $marker"
     else

@@ -17,6 +17,16 @@
  * The ordinary-stall branch calls _exit(1) and is therefore not run here; that
  * branch is checked structurally in tools/modtest.sh.
  *
+ * The diagnostics added for scheduling/tracefs analysis are also covered offline:
+ *   - diag_join_lines(): the bounded cgroup field keeps every membership line,
+ *     escapes control bytes, never emits a line break, and always marks a value
+ *     that did not fit;
+ *   - feed_line() accounting: a parsed pten line counts per probe, a foreign
+ *     line is not ours, and a malformed line that names one of our events is
+ *     counted as invalid rather than foreign;
+ *   - state_write_float() without --state-dir is not timed, maintenance phase
+ *     names are stable, and schedstat deltas report -1 instead of a fake zero.
+ *
  * Build:  cc -O2 -Wall -Wextra -o relay_selftest tools/relay_selftest.c -lm
  * Run:    ./relay_selftest        (exit 0 = pass; "ok"/"FAIL" lines on stdout)
  */
@@ -159,6 +169,68 @@ int main(void) {
     hc_verdict(HC_PROBES_OK | HC_TRACING_FIXED, v, sizeof(v));
     bad += check("verified probes + re-enabled tracing says both",
                  strstr(v, "present") != NULL && strstr(v, "re-enabled") != NULL);
+
+    /* 11. The cgroup diagnostic joins EVERY membership line into one bounded
+           field: newlines become ';', control bytes become '?', a value that
+           does not fit is marked, and nothing is silently lost to the first
+           line (cgroup v1 lists one line per controller). */
+    char jb[64];
+    const char *cg = "0::/uid_1000/pid_42\n1:memory:/x\r\n\x01z";
+    size_t jn = diag_join_lines(cg, strlen(cg), jb, sizeof(jb), 0);
+    bad += check("cgroup field keeps every membership line",
+                 strcmp(jb, "0::/uid_1000/pid_42;1:memory:/x;?z") == 0);
+    bad += check("cgroup field reports the bytes it wrote", jn == strlen(jb));
+    bad += check("cgroup field never emits a line break",
+                 strchr(jb, '\n') == NULL && strchr(jb, '\r') == NULL);
+    diag_join_lines("abcdefghij", 10, jb, 5, 0);
+    bad += check("cgroup field respects the field cap and marks the cut",
+                 strlen(jb) <= 4 && strchr(jb, '+') != NULL);
+    diag_join_lines("abc", 3, jb, sizeof(jb), 1);
+    bad += check("cgroup field marks a truncated value", strcmp(jb, "abc+") == 0);
+    bad += check("a missing event enable reads unknown, not disabled",
+                 probe_enable_value("gxr-selftest-no-such-event") == -1);
+
+    /* 12. Per-probe / per-line accounting separates "quiet", "foreign traffic"
+           and "our lines do not parse" without touching any file. */
+    long long pten0 = g_evPer[0], ln0 = g_lnTotal, lbad0 = g_lnBad, fgn0 = g_lnForeign;
+    int fed = feed_line("          gxr_alvr-1  [000] ....  1.000000: pten: idx=0 "
+                        "v0=1065353216 v1=1065353216 v2=1065353216 v3=1065353216 "
+                        "v4=1065353216 v5=1065353216");
+    bad += check("a parsed pten line counts as our event", fed == 1 && g_evPer[0] == pten0 + 1);
+    bad += check("a parsed line counts in the line total", g_lnTotal == ln0 + 1);
+    feed_line("          other-1     [000] ....  1.000000: someone_else: x=1");
+    bad += check("a foreign line is counted separately", g_lnForeign == fgn0 + 1);
+    fed = feed_line("          gxr_alvr-1  [000] ....  1.000000: pten: idx=0");
+    bad += check("a malformed line of ours is invalid, not foreign",
+                  fed == 0 && g_lnBad == lbad0 + 1 && g_lnForeign == fgn0 + 1);
+    long long lost0 = g_lnLost, lostev0 = g_evLost;
+    feed_line("CPU:0 [LOST 13 EVENTS]");
+    bad += check("trace_pipe lost-event notices count separately",
+                 g_lnLost == lost0 + 1 && g_evLost == lostev0 + 13);
+
+    /* 13. Timed state writes only exist when --state-dir is set, and the
+           maintenance phase stays a plain name (the watchdog prints it). */
+    long long writes0 = g_stateWrites;
+    state_write_float("dilmin", 3.0f);   /* g_stateDir is NULL in this harness */
+    bad += check("a state write without --state-dir is not counted", g_stateWrites == writes0);
+    bad += check("maintenance phase names are stable",
+                 strcmp(maint_phase_name(MAINT_NONE), "none") == 0 &&
+                 strcmp(maint_phase_name(MAINT_REARM), "rearm") == 0 &&
+                 strcmp(maint_phase_name(MAINT_RING), "ring-read") == 0 &&
+                 strcmp(maint_phase_name(MAINT_TARGET), "resolve-target") == 0);
+
+    /* 14. schedstat deltas: the first sample has nothing to compare against, and
+           an unreadable file is reported as unknown (-1), never as zero. */
+    long long c1 = 0, r1 = 0, c2 = 0, r2 = 0;
+    int sc0 = sched_sample(&c1, &r1);
+    bad += check("schedstat sample is positive or honestly unavailable",
+                 sc0 != 0 || (c1 > 0 && r1 >= 0));
+    int sc1 = sched_delta_ms(&c1, &r1);
+    int sc2 = sched_delta_ms(&c2, &r2);
+    bad += check("the first schedstat sample reports no delta", sc1 == -1);
+    bad += check("schedstat reports a delta or an honest unknown", sc2 == 0 || sc2 == -1);
+    if (sc2 == 0)
+        bad += check("schedstat deltas are not negative", c2 >= 0 && r2 >= 0);
 
     printf("selftest_bad=%d\n", bad);
     return bad ? 1 : 0;

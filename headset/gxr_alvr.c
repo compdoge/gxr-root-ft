@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <math.h>
 #include <net/if.h>
 #include <poll.h>
@@ -61,16 +62,15 @@
 
 /* Reported in the startup log and by --version, so the running build is always
    identifiable (avoids "is the new binary actually live?" confusion). */
-#define GXR_VERSION "1.3.12"
+#define GXR_VERSION "1.3.13"
 
 #define TRACE "/sys/kernel/tracing"
-/* Per-CPU trace ring buffer. The probes fire about 330 times a second, which is
-   roughly 50 KB/s of trace text in total, so 1024 KB per CPU is on the order of
-   two minutes of backlog on each of the 6 cores -- and the loop drains every
-   16 ms, so it never comes close to that. This used to be 16384 KB, which is
-   16x more: close to 96 MB of UNRECLAIMABLE kernel memory held for the whole
-   session on a 16 GB device. That size existed to survive the old blocking
-   trace_pipe read (a parked reader let the buffer fill), and that read is gone. */
+/* Per-CPU trace ring buffer. About 330 events/s can be roughly 20 KB/s of
+   binary records in total; if most probes land on one CPU, a long relay pause
+   could fill its 1024 KB ring. The reader normally drains every 16 ms, but a
+   stalled process cannot drain it. The former 16384 KB/CPU ring cost nearly
+   96 MB of unreclaimable memory on a six-core device. Read back the effective
+   size and count any [LOST ... EVENTS] notices instead of assuming no loss. */
 #define RING_KB 1024
 #define EYE_PLUGIN "/vendor/lib64/libperception_eye_tracking_host_plugin.so"
 #define FACE_PLUGIN "/vendor/lib64/libperception_face_parameter_tracking_host_plugin.so"
@@ -450,29 +450,100 @@ static int acquire_lock(void) {
    the Manager (the app's cgroup), and only the second is tied to an app that
    Android may freeze when it goes cached. The log used to record neither, so an
    exported log could not answer that question without adb. This prints one
-   bounded line at startup.
+   bounded line at startup, stamped with CLOCK_MONOTONIC ms so it can be placed
+   against the heartbeat's t= values.
 
    Safety: only kernel identity fields are read - no environment, no argv, no
-   tokens or pairing data. Every field is read into a fixed buffer, cut at the
-   first newline, length-capped, and non-printable bytes become '?', so a strange
-   procfs value can neither forge a log line nor make the output unbounded. Any
-   read failure prints "unknown" and the start continues. */
+   command lines, no tokens or pairing data. Every field is read into a fixed
+   buffer, cut at the first newline, length-capped, and non-printable bytes become
+   '?', so a strange procfs value can neither forge a log line nor make the output
+   unbounded. Any read failure prints "unknown" and the start continues.
+
+   cgroup is the exception to "cut at the first newline": cgroup v1 lists one
+   membership line per controller, and the app/UID bucket that explains a Manager
+   start may not be the first line. The whole file is therefore read up to a small
+   byte cap and joined into ONE field (line breaks become ';'), with a trailing
+   '+' when the byte or field cap cut it. Only the joined membership text is
+   logged - never a file path, an environment value or a command line. */
 #define DIAG_FIELD 96
+#define DIAG_CGROUP_READ 2048
+#define DIAG_CGROUP_FIELD 768
+#define DIAG_CHAIN 192
+#define DIAG_HOPS 6
+
+static void diag_sanitize(char *s) {
+    for (char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c > 0x7e) *p = '?';
+    }
+}
 
 static int read_diag_field(const char *path, char *out, size_t cap) {
     out[0] = '\0';
     if (cap < 2) return -1;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, out, cap - 1);
+    ssize_t n;
+    do { n = read(fd, out, cap - 1); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) { out[0] = '\0'; return -1; }
     out[n] = '\0';
     out[strcspn(out, "\r\n")] = '\0';
-    for (char *p = out; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20 || c > 0x7e) *p = '?';
+    diag_sanitize(out);
+    return 0;
+}
+
+/* Join a multi-line procfs value into one printable, bounded field. Pure (no
+   file access) so the offline selftest can exercise the escaping and truncation
+   rules directly. A '+' marks a value that did not fit; the result is always
+   NUL-terminated within cap and never contains a line break. */
+static size_t diag_join_lines(const char *raw, size_t rawlen, char *out, size_t cap,
+                              int rawTruncated) {
+    if (!cap) return 0;
+    size_t at = 0, i = 0;
+    int lastSep = 0;
+    /* One byte is reserved for the truncation marker and one for the NUL, so a
+       value that does not fit is always marked rather than silently cut. */
+    for (; i < rawlen && at + 2 < cap; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == '\r' || c == '\n') {
+            if (at && !lastSep) out[at++] = ';';
+            lastSep = 1;
+            continue;
+        }
+        if (c < 0x20 || c > 0x7e) c = '?';
+        out[at++] = (char)c;
+        lastSep = 0;
     }
+    while (at && out[at - 1] == ';') at--;
+    int cut = rawTruncated || (i < rawlen);
+    if (cut && at + 1 < cap) out[at++] = '+';
+    out[at] = '\0';
+    return at;
+}
+
+/* Bounded read of the full /proc/self/cgroup membership text (see above).
+   Returns 0 on success, -1 when the file could not be read at all. */
+static int read_cgroup_joined(char *out, size_t cap) {
+    if (!cap) return -1;
+    int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char raw[DIAG_CGROUP_READ];
+    size_t got = 0;
+    int rawTrunc = 0, failed = 0;
+    for (;;) {
+        if (got >= sizeof(raw)) { rawTrunc = 1; break; }
+        ssize_t n = read(fd, raw + got, sizeof(raw) - got);
+        if (n > 0) { got += (size_t)n; continue; }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        failed = 1;
+        break;
+    }
+    close(fd);
+    if (failed) return -1;
+    if (!got) return -1;
+    if (!diag_join_lines(raw, got, out, cap, rawTrunc)) snprintf(out, cap, "empty");
     return 0;
 }
 
@@ -492,8 +563,8 @@ static int read_stat_ppid(const char *path) {
 static void log_process_context(void) {
     int ppid = read_stat_ppid("/proc/self/stat");
     char parent[DIAG_FIELD] = "unknown";
-    char chain[192] = "unknown";
-    char cgroup[192] = "unknown";
+    char chain[DIAG_CHAIN] = "unknown";
+    char cgroup[DIAG_CGROUP_FIELD] = "unknown";
     char oom[32] = "unknown";
 
     if (ppid > 0) {
@@ -501,34 +572,40 @@ static void log_process_context(void) {
         snprintf(p, sizeof(p), "/proc/%d/comm", ppid);
         if (read_diag_field(p, parent, sizeof(parent)) != 0)
             snprintf(parent, sizeof(parent), "unknown");
-        /* Up to four ancestors, nearest first (a boot start looks like
-           "sh<sh<ksud<init"; a Manager start shows the app instead of ksud).
-           Each hop is bounded and stops on an unreadable /proc entry or pid loop. */
+        /* Up to six ancestors, nearest first (a boot start looks like
+           "sh<sh<ksud<init"; a Manager start shows the Manager app in place of
+           ksud, and the extra hops make that difference visible even through a
+           wrapper). Each hop is bounded and stops on an unreadable /proc entry or
+           pid loop; "<.." says more ancestors exist but did not fit. Only comm
+           names are read - never a command line. */
         size_t used = 0;
         chain[0] = '\0';
         int pid = ppid;
-        for (int hop = 0; hop < 4 && pid > 1; hop++) {
+        for (int hop = 0; hop < DIAG_HOPS && pid > 1; hop++) {
             char cp[64], comm[DIAG_FIELD], sp[64];
             snprintf(cp, sizeof(cp), "/proc/%d/comm", pid);
             if (read_diag_field(cp, comm, sizeof(comm)) != 0) break;
             /* Compose the hop first and commit only if it fits whole: a
                half-truncated process name would be misleading in a diagnostic. */
-            char hop[DIAG_FIELD + 2];
-            int w = snprintf(hop, sizeof(hop), "%s%s", used ? "<" : "", comm);
+            char hopbuf[DIAG_FIELD + 2];
+            int w = snprintf(hopbuf, sizeof(hopbuf), "%s%s", used ? "<" : "", comm);
             if (w < 0 || (size_t)w >= sizeof(chain) - used) break;
-            memcpy(chain + used, hop, (size_t)w + 1);
+            memcpy(chain + used, hopbuf, (size_t)w + 1);
             used += (size_t)w;
             snprintf(sp, sizeof(sp), "/proc/%d/stat", pid);
             int next = read_stat_ppid(sp);
             if (next <= 0 || next == pid) break;
             pid = next;
         }
+        if (used && pid > 1 && used + 4 < sizeof(chain))
+            memcpy(chain + used, "<..", 4);   /* more ancestors exist, not shown */
         if (!chain[0]) snprintf(chain, sizeof(chain), "%s", parent);
     }
-    read_diag_field("/proc/self/cgroup", cgroup, sizeof(cgroup));
-    read_diag_field("/proc/self/oom_score_adj", oom, sizeof(oom));
-    fprintf(stderr, "gxr_alvr: process: pid=%d ppid=%d parent=%s chain=%s cgroup=%s oom_score_adj=%s\n",
-            (int)getpid(), ppid, parent, chain, cgroup, oom);
+    read_cgroup_joined(cgroup, sizeof(cgroup));
+    if (read_diag_field("/proc/self/oom_score_adj", oom, sizeof(oom)) != 0)
+        snprintf(oom, sizeof(oom), "unknown");
+    fprintf(stderr, "gxr_alvr: process: pid=%d ppid=%d parent=%s chain=%s cgroup=%s oom_score_adj=%s t=%lld\n",
+            (int)getpid(), ppid, parent, chain, cgroup, oom, now_ms());
     fflush(stderr);   /* verbose buffering is already active at this point */
 }
 
@@ -569,6 +646,32 @@ static void gaze_map(const float d[3], float *gx, float *gy) {
 #define PROBE_ALL ((1u << PROBE_N) - 1)
 #define PROBE_PTEN PROBE_BIT(0)      /* mandatory: arm failure exits rc=3 */
 #define PROBE_CARRY 64               /* > longest key ("uprobes/tongue " is 15) */
+/* Per-event enable files and the effective ring size. Like the event list they
+   live in tracefs, so they are sampled only inside the g_maint-guarded
+   maintenance window (or once at startup, before the watchdog is armed); the
+   heartbeat prints these cached values and never opens a tracefs file itself.
+   An enable file that cannot be read becomes '?' (unknown) and is never
+   presented as "disabled". */
+static char g_hcEnStr[PROBE_N + 1] = "?????";   /* '1'/'0'/'?' per event */
+static int g_ringKb = -1;                       /* buffer_size_kb readback, -1 unknown */
+static int g_ringTotalKb = -1;                  /* buffer_total_size_kb readback */
+static int g_ringWarned;                        /* one line while the ring differs */
+/* Maintenance phase, as a signal-safe integer so on_alarm() can name the
+   operation that was in flight without touching any file itself. */
+enum { MAINT_NONE = 0, MAINT_SCAN, MAINT_REARM, MAINT_TRACING, MAINT_ENABLE, MAINT_RING,
+       MAINT_TARGET };
+static volatile sig_atomic_t g_maintPhase = MAINT_NONE;
+static const char *maint_phase_name(int p) {
+    switch (p) {
+    case MAINT_SCAN: return "probe-scan";
+    case MAINT_REARM: return "rearm";
+    case MAINT_TRACING: return "tracing-on";
+    case MAINT_ENABLE: return "enable-read";
+    case MAINT_RING: return "ring-read";
+    case MAINT_TARGET: return "resolve-target";
+    default: return "none";
+    }
+}
 static int probe_snapshot(unsigned *mask) {
     if (mask) *mask = 0;
     int fd = open(TRACE "/uprobe_events", O_RDONLY);
@@ -633,6 +736,53 @@ static int tracing_enabled(void) {
     close(f);
     if (n != 1) return -1;
     return c == '1';
+}
+/* 1/0 = that event's enable file, -1 = could not read it. Maintenance only:
+   reading an enable file can take the tracefs event mutex, which is exactly why
+   the heartbeat must not do it. */
+static int probe_enable_value(const char *name) {
+    char p[128], c = 0;
+    snprintf(p, sizeof(p), "%s/events/uprobes/%s/enable", TRACE, name);
+    int f = open(p, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return -1;
+    ssize_t n;
+    do { n = read(f, &c, 1); } while (n < 0 && errno == EINTR);
+    close(f);
+    if (n != 1) return -1;
+    if (c == '1') return 1;
+    if (c == '0') return 0;
+    return -1;
+}
+/* Refresh the cached per-event enable string ('1'/'0'/'?', in probe-bit order).
+   A failed read is '?' (unknown), never 0: a read error must not look like a
+   probe this relay switched off. Maintenance only. */
+static void hc_sample_enables(void) {
+    static const char *names[PROBE_N] = { "pten", "dir", "bs", "jaw", "tongue" };
+    for (int i = 0; i < PROBE_N; i++) {
+        int v = probe_enable_value(names[i]);
+        g_hcEnStr[i] = (v < 0) ? '?' : (v ? '1' : '0');
+    }
+    g_hcEnStr[PROBE_N] = '\0';
+}
+/* Read the EFFECTIVE ring size back: buffer_size_kb is the per-CPU value, and
+   buffer_total_size_kb is the summed total across CPUs. This answers "what did
+   this run actually get", which a write request alone cannot. The per-CPU stats
+   files are deliberately not read: their layout differs between kernels and the
+   total already carries the CPU count, so a wrong parse would be worse than no
+   reading. Returns 0 when the per-CPU value was read (total may be -1). */
+static int ring_readback(int *perKb, int *totalKb) {
+    char b[32];
+    *perKb = -1;
+    *totalKb = -1;
+    if (read_diag_field(TRACE "/buffer_size_kb", b, sizeof(b)) != 0) return -1;
+    long per = strtol(b, NULL, 10);
+    if (per <= 0 || per > 1048576) return -1;
+    *perKb = (int)per;
+    if (read_diag_field(TRACE "/buffer_total_size_kb", b, sizeof(b)) == 0) {
+        long tot = strtol(b, NULL, 10);
+        if (tot > 0 && tot <= 64 * 1048576) *totalKb = (int)tot;
+    }
+    return 0;
 }
 static void re_arm(void) {
     tracefs_cleanup();
@@ -724,6 +874,7 @@ static int health_check(void) {
     int flags = 0;
     unsigned mask = 0;
     int maskKnown = 0;
+    g_maintPhase = MAINT_SCAN;
     int snap = probe_snapshot(&mask);
     long long now = now_ms();
 
@@ -756,6 +907,7 @@ static int health_check(void) {
             rearm_allowed(now, g_lastRearmMs, g_rearmFails)) {
             unsigned required = g_hcBaseMask;
             unsigned after = 0;
+            g_maintPhase = MAINT_REARM;
             re_arm();
             g_lastRearmMs = now_ms();
             int asnap = probe_snapshot(&after);
@@ -789,6 +941,7 @@ static int health_check(void) {
         }
     }
 
+    g_maintPhase = MAINT_TRACING;
     int on = tracing_enabled();
     if (on == 0) {
         write_file(TRACE "/tracing_on", "1\n");
@@ -825,6 +978,36 @@ static int health_check(void) {
     g_hcProbes = maskKnown ? probe_count(mask) : -1;
     g_hcBase = probe_count(g_hcBaseMask);
     g_hcOn = on;
+    /* Observational readbacks, still inside the maintenance window: the enable
+       file of each event and the effective ring size. Neither can trigger a
+       re-arm; they only make the next heartbeat answerable. */
+    g_maintPhase = MAINT_ENABLE;
+    char enPrev[PROBE_N + 1];
+    memcpy(enPrev, g_hcEnStr, sizeof(enPrev));
+    hc_sample_enables();
+    /* A change is worth one line: it is how "someone else disabled an event"
+       becomes visible instead of looking like a quiet device. The compare is
+       skipped when the previous state was unknown, so startup does not log a
+       transition it cannot describe. */
+    if (enPrev[0] != '?' && strcmp(enPrev, g_hcEnStr) != 0) {
+        fprintf(stderr, "gxr_alvr: event enable changed: pten=%c dir=%c bs=%c jaw=%c tongue=%c "
+                        "(was %s)\n",
+                g_hcEnStr[0], g_hcEnStr[1], g_hcEnStr[2], g_hcEnStr[3], g_hcEnStr[4], enPrev);
+    }
+    g_maintPhase = MAINT_RING;
+    int ringPer = -1, ringTot = -1;
+    if (ring_readback(&ringPer, &ringTot) == 0) {
+        g_ringKb = ringPer;
+        g_ringTotalKb = ringTot;
+        if (ringPer != RING_KB && !g_ringWarned) {
+            g_ringWarned = 1;
+            fprintf(stderr, "gxr_alvr: effective trace ring is %d KB/CPU, not the %d KB/CPU "
+                            "this run asked for (not rewriting it here)\n", ringPer, RING_KB);
+        } else if (ringPer == RING_KB) {
+            g_ringWarned = 0;
+        }
+    }
+    g_maintPhase = MAINT_NONE;
     g_hcMs = now_ms();
     return flags;
 }
@@ -1212,6 +1395,27 @@ static volatile sig_atomic_t g_maintWarned;  /* already said it has not returned
 static long long g_evCount;             /* OUR probe events parsed */
 static long long g_txCount;             /* datagrams sent */
 static long long g_computeCount;        /* frames computed (should track the tx rate) */
+/* Per-probe and per-line accounting, so a heartbeat can separate "the device is
+   quiet" from "one probe never fires" and from "lines arrive but do not parse".
+   Order is the probe-bit order: pten, dir, bs, jaw, tongue. */
+static long long g_evPer[PROBE_N];
+static long long g_lnTotal;             /* complete trace lines assembled */
+static long long g_lnForeign;           /* lines that are not ours (other tracefs users) */
+static long long g_lnBad;               /* lines that name one of ours but did not parse */
+static long long g_lnOverflow;          /* lines dropped or clipped by the line buffer */
+static long long g_lnLost;              /* trace_pipe [LOST ... EVENTS] notices */
+static long long g_evLost;              /* events named by those notices */
+static long long g_rdCalls;             /* trace_pipe read() calls that returned bytes */
+static long long g_rdBytes;             /* bytes read from trace_pipe */
+static long long g_rdErr;               /* read() failures other than EINTR/EAGAIN */
+/* Largest gap between two loop iterations since the last heartbeat. The 15 s
+   heartbeat and the 5 s watchdog both miss a 0.5-1 s scheduling stall, which is
+   long enough to be visible in tracking; this reports it without acting on it. */
+static long long g_hbLastTickMs;        /* previous loop iteration */
+static long long g_hbMaxGapMs;          /* largest inter-iteration gap in this window */
+/* Previous /proc/self/schedstat sample (CLOCK-independent counters, ns). */
+static int g_schedHave;
+static long long g_schedCpuNs, g_schedRunNs;
 static int g_quietCount;                /* quiet episodes logged so far */
 static int g_quietActive;               /* already logged this quiet episode */
 static int g_hbMs = HB_MS;              /* heartbeat interval, slowed past the cap */
@@ -1227,6 +1431,42 @@ static long long g_lastTxMs, g_lastDataMs;   /* last datagram sent / last device
    event. Expressions themselves cannot get faster than their source. */
 static int g_dirty;
 static long long g_lastComputeMs;
+
+/* CPU time and scheduler run-queue wait for THIS thread, from
+   /proc/self/schedstat (fields: sum_exec_runtime, sched_info.run_delay,
+   sched_info.pcount, in ns). One small procfs read per heartbeat: procfs, not
+   tracefs, so it takes none of the tracefs locks the heartbeat must stay out of.
+   The kernel prints "0 0 0" when sched_info is disabled (kernel.sched_schedstats
+   off), so an all-zero read is reported as unavailable rather than as a
+   suspiciously perfect zero. */
+static int sched_sample(long long *cpuNs, long long *runNs) {
+    char b[128];
+    if (read_diag_field("/proc/self/schedstat", b, sizeof(b)) != 0) return -1;
+    long long c = 0, r = 0;
+    if (sscanf(b, "%lld %lld", &c, &r) != 2 || c < 0 || r < 0) return -1;
+    if (c == 0 && r == 0) return -1;
+    *cpuNs = c;
+    *runNs = r;
+    return 0;
+}
+/* Returns 0 with deltas in ms since the previous call, -1 when there is no
+   previous sample or schedstat is unavailable (logged as cpu=-1 runq=-1, never
+   as 0). */
+static int sched_delta_ms(long long *cpuMs, long long *runMs) {
+    long long c = 0, r = 0;
+    *cpuMs = -1;
+    *runMs = -1;
+    if (sched_sample(&c, &r) != 0) return -1;
+    int had = g_schedHave;
+    long long dc = c - g_schedCpuNs, dr = r - g_schedRunNs;
+    g_schedCpuNs = c;
+    g_schedRunNs = r;
+    g_schedHave = 1;
+    if (!had || dc < 0 || dr < 0) return -1;   /* first sample, or counters reset */
+    *cpuMs = dc / 1000000;
+    *runMs = dr / 1000000;
+    return 0;
+}
 
 /* Dormant: no probe event recently, so there is nothing to parse and nothing to
    say past a keepalive. Dormant from the start too (g_lastDataMs is 0 until the
@@ -1326,24 +1566,55 @@ static int state_exists(const char *name) {
     return p[0] && access(p, F_OK) == 0;
 }
 
+/* A state write sits on the loop's own path: a committed dilation extreme saves
+   the range immediately, so a slow filesystem on that write shows up as a
+   tracking gap instead of as anything in the log. Time the whole operation and
+   report only the DURATION. The file path and its contents never reach the log.
+   Individual slow writes are rate-limited; the heartbeat carries count/max. */
+#define STATE_SLOW_MS 50
+#define STATE_SLOW_REPORT_MS 10000
+static long long g_stateWrites, g_stateSlow, g_stateMaxMs, g_stateReportMs;
+
+static void state_write_note(long long ms) {
+    g_stateWrites++;
+    if (ms > g_stateMaxMs) g_stateMaxMs = ms;
+    if (ms >= STATE_SLOW_MS) {
+        g_stateSlow++;
+        long long now = now_ms();
+        if (now - g_stateReportMs < STATE_SLOW_REPORT_MS) return;
+        g_stateReportMs = now;
+        fprintf(stderr, "gxr_alvr: dilation state write took %lld ms (slow write #%lld, max %lld ms)\n",
+                ms, g_stateSlow, g_stateMaxMs);
+    } else if (g_stateWrites == 1) {
+        /* One line on the first write proves the timing is wired up; after that
+           only slow writes get a line and the heartbeat carries count/max. */
+        fprintf(stderr, "gxr_alvr: first dilation state write took %lld ms "
+                        "(heartbeat carries count/max)\n", ms);
+    }
+}
+
 static void state_write_float(const char *name, float v) {
     static int warned;
     char p[512], tmp[544];
     state_path(p, sizeof(p), name);
     if (!p[0]) return;
+    long long t0 = now_us();
     snprintf(tmp, sizeof(tmp), "%s.tmp", p);
     FILE *f = fopen(tmp, "w");
     if (!f) {
         if (!warned) { warned = 1; fprintf(stderr, "gxr_alvr: cannot write %s: %s\n", p, strerror(errno)); }
+        state_write_note((now_us() - t0) / 1000);
         return;
     }
     fprintf(f, "%.3f\n", (double)v);
     if (fclose(f) != 0 || rename(tmp, p) != 0) {
         if (!warned) { warned = 1; fprintf(stderr, "gxr_alvr: cannot save %s: %s\n", p, strerror(errno)); }
         unlink(tmp);   /* never leave a half-written file */
+        state_write_note((now_us() - t0) / 1000);
         return;
     }
     chmod(p, 0644);
+    state_write_note((now_us() - t0) / 1000);
 }
 
 static void state_unlink(const char *name) {
@@ -1881,7 +2152,11 @@ static void compute_and_send(void) {
    the GLOBAL pipe: when anything else has tracefs events enabled (a capture
    script, a vendor tracer) its lines land here too. Counting and timestamping
    only our own events keeps the heartbeat, the quiet detector and the transmit
-   hold honest -- a foreign event must not look like the device feeding us. */
+   hold honest -- a foreign event must not look like the device feeding us.
+   Lines that are not ours are split into "foreign" and "invalid": a line that
+   names one of our events but does not parse is a malformed/partial event, which
+   is a different fault from another tool's traffic, and both counts are bounded
+   scalars reported in the heartbeat. */
 static int feed_line(const char *line) {
     int idx; float v[6];
     int eye; float d[3];
@@ -1889,26 +2164,31 @@ static int feed_line(const char *line) {
     float jv[4];
     float tv[TONGUE_N];
 
+    g_lnTotal++;
     if (parse_dir(line, &eye, d) == 0) {
         if (eye == 0) { memcpy(g_Ldir, d, 12); g_eyedir_mask |= 1; }
         else          { memcpy(g_Rdir, d, 12); g_eyedir_mask |= 2; }
         g_eyedir_ms = now_ms();
         g_dirty = 1;
+        g_evPer[1]++;
         return 1;
     }
     if (parse_bs(line, fv) == 0) {
         memcpy(g_face, fv, sizeof(fv)); g_face_ms = now_ms();
         g_dirty = 1;
+        g_evPer[2]++;
         return 1;
     }
     if (parse_jaw(line, jv) == 0) {
         memcpy(g_jaw, jv, sizeof(jv)); g_jaw_ms = now_ms();
         g_dirty = 1;
+        g_evPer[3]++;
         return 1;
     }
     if (parse_tongue(line, tv) == 0) {
         memcpy(g_tongue, tv, sizeof(tv)); g_tongue_ms = now_ms();
         g_dirty = 1;
+        g_evPer[4]++;
         return 1;
     }
     if (parse_pten(line, &idx, v) == 0) {
@@ -1920,8 +2200,24 @@ static int feed_line(const char *line) {
         }
         g_pupil_ms = now_ms();
         g_dirty = 1;
+        g_evPer[0]++;
         return 1;
     }
+    static const char *const tag[PROBE_N] = { "pten:", "dir:", "bs:", "jaw:", "tongue:" };
+    const char *lost = strstr(line, "[LOST ");
+    if (lost) {
+        char *end = NULL;
+        unsigned long long count = strtoull(lost + 6, &end, 10);
+        if (end != lost + 6 && end && strncmp(end, " EVENTS]", 8) == 0) {
+            g_lnLost++;
+            if (count <= (unsigned long long)(LLONG_MAX - g_evLost))
+                g_evLost += (long long)count;
+        }
+    }
+    for (int i = 0; i < PROBE_N; i++) {
+        if (strstr(line, tag[i])) { g_lnBad++; return 0; }
+    }
+    g_lnForeign++;
     return 0;
 }
 
@@ -1990,7 +2286,11 @@ static void usage(FILE *f, const char *argv0) {
    killing the relay because it was legitimately maintaining tracefs is how a
    kill/restart loop starts.
    Async-signal-safe only: clock_gettime, write, _exit (the tiny formatting below
-   uses no stdio). */
+   uses no stdio) and reads of the handler's own phase/counter scalars. The
+   counters are plain aligned 64-bit values, so a read here is best-effort
+   diagnostic data, not synchronization: it can be a beat stale, and it is never
+   used to decide anything. No file is opened or read from this handler - the
+   phase integer is set by the main loop instead. */
 static size_t put_str(char *b, size_t cap, size_t at, const char *s) {
     while (*s && at + 1 < cap) b[at++] = *s++;
     return at;
@@ -2015,21 +2315,29 @@ static void on_alarm(int s) {
         long long held = (m && now_ms() > m) ? (now_ms() - m) : 0;
         if (held > MAINT_WARN_MS && !g_maintWarned) {
             g_maintWarned = 1;
-            char b[256];
+            char b[384];
             size_t at = 0;
             at = put_str(b, sizeof(b), at, "gxr_alvr: watchdog: tracefs maintenance has not returned for ");
             at = put_ll(b, sizeof(b), at, held);
+            at = put_str(b, sizeof(b), at, " ms (or the process was not scheduled during it); phase=");
+            at = put_str(b, sizeof(b), at, maint_phase_name((int)g_maintPhase));
+            at = put_str(b, sizeof(b), at, " ev=");
+            at = put_ll(b, sizeof(b), at, g_evCount);
+            at = put_str(b, sizeof(b), at, " rd=");
+            at = put_ll(b, sizeof(b), at, g_rdCalls);
+            at = put_str(b, sizeof(b), at, " t=");
+            at = put_ll(b, sizeof(b), at, now_ms());
             at = put_str(b, sizeof(b), at,
-                         " ms (or the process was not scheduled during it); not exiting "
-                         "(a mid-operation kill is unsafe), but the relay is not making progress\n");
+                         "; not exiting (a mid-operation kill is unsafe), but the relay is not making progress\n");
             ssize_t w = write(2, b, at);
             (void)w;
         }
         return;
     }
-    long long gap = now_ms() - g_loopTickMs;
+    long long alarmMs = now_ms();
+    long long gap = alarmMs - g_loopTickMs;
     if (gap <= WATCHDOG_MS) return;
-    char b[224];
+    char b[384];
     size_t at = 0;
     if (gap > LONG_GAP_MS) {
         g_loopTickMs = now_ms();                      /* resume from here */
@@ -2040,11 +2348,28 @@ static void on_alarm(int s) {
         at = put_str(b, sizeof(b), at, " ms (over ");
         at = put_ll(b, sizeof(b), at, LONG_GAP_MS);
         at = put_str(b, sizeof(b), at,
-                     " ms); the process was not scheduled or was blocked, not a slow loop; resuming\n");
+                     " ms); the process was not scheduled or was blocked, not a slow loop; resuming");
+        at = put_str(b, sizeof(b), at, " (ev=");
+        at = put_ll(b, sizeof(b), at, g_evCount);
+        at = put_str(b, sizeof(b), at, " tx=");
+        at = put_ll(b, sizeof(b), at, g_txCount);
+        at = put_str(b, sizeof(b), at, " rd=");
+        at = put_ll(b, sizeof(b), at, g_rdCalls);
+        at = put_str(b, sizeof(b), at, " swmax=");
+        at = put_ll(b, sizeof(b), at, g_stateMaxMs);
+        at = put_str(b, sizeof(b), at, "ms t=");
+        at = put_ll(b, sizeof(b), at, alarmMs);
+        at = put_str(b, sizeof(b), at, ")\n");
     } else {
         at = put_str(b, sizeof(b), at, "gxr_alvr: watchdog: main loop made no progress for ");
         at = put_ll(b, sizeof(b), at, gap);
-        at = put_str(b, sizeof(b), at, " ms; exiting so the supervisor can restart\n");
+        at = put_str(b, sizeof(b), at, " ms; exiting so the supervisor can restart (ev=");
+        at = put_ll(b, sizeof(b), at, g_evCount);
+        at = put_str(b, sizeof(b), at, " tx=");
+        at = put_ll(b, sizeof(b), at, g_txCount);
+        at = put_str(b, sizeof(b), at, " t=");
+        at = put_ll(b, sizeof(b), at, alarmMs);
+        at = put_str(b, sizeof(b), at, ")\n");
     }
     ssize_t w = write(2, b, at);
     (void)w;
@@ -2115,7 +2440,14 @@ int main(int argc, char **argv) {
        override. Explicit values ARE the lock (that is the "type the numbers and
        stick with them" path); the files are what the WebUI's Lock/Unlock writes.
        A selftest is a socket check and must not touch the state files. */
-    if (!selftest) dil_load();
+    if (!selftest) {
+        /* Startup-only read of the persisted range (dilmin/dilmax/dillock). Its
+           duration is logged without the path: a slow module directory is a
+           plausible startup cost and this makes it measurable. */
+        long long st0 = now_us();
+        dil_load();
+        fprintf(stderr, "gxr_alvr: dilation state load took %lld ms\n", (now_us() - st0) / 1000);
+    }
     int cliLoOk = isfinite(cli_dil_min) && cli_dil_min > 0.0f && cli_dil_min <= 100.0f;
     int cliHiOk = isfinite(cli_dil_max) && cli_dil_max > 0.0f && cli_dil_max <= 100.0f;
     if (!selftest && cliLoOk && cliHiOk && cli_dil_max > cli_dil_min) {
@@ -2131,8 +2463,10 @@ int main(int argc, char **argv) {
             state_write_float("dilmax", g_maxMm);
             char lk[512];
             state_path(lk, sizeof(lk), "dillock");
+            long long lt0 = now_us();
             FILE *lf = fopen(lk, "w");
             if (lf) fclose(lf);
+            state_write_note((now_us() - lt0) / 1000);
         }
     } else if (!selftest && (cli_dil_min != 0.0f || cli_dil_max != 0.0f)) {
         fprintf(stderr, "gxr_alvr: --dil-min/--dil-max need finite values with 0 < min < max <= 100 "
@@ -2260,10 +2594,26 @@ int main(int argc, char **argv) {
     g_hcProbes = (probe_snapshot(&smask) == 0) ? probe_count(smask) : -1;
     g_hcBase = probe_count(g_hcBaseMask);
     g_hcOn = tracing_enabled();
+    /* Observational readbacks, before the watchdog exists (so no maintenance
+       guard is needed): what the ring actually became, and whether each event's
+       enable file reads back as enabled. A read failure is reported as such and
+       never as "disabled". */
+    hc_sample_enables();
+    int ringPer = -1, ringTot = -1;
+    if (ring_readback(&ringPer, &ringTot) == 0) {
+        g_ringKb = ringPer;
+        g_ringTotalKb = ringTot;
+        fprintf(stderr, "gxr_alvr: trace ring read back %d KB/CPU, %d KB total (asked %d KB/CPU)\n",
+                ringPer, ringTot, RING_KB);
+    } else {
+        fprintf(stderr, "gxr_alvr: trace ring size could not be read back (asked %d KB/CPU)\n", RING_KB);
+    }
+    fprintf(stderr, "gxr_alvr: event enable read back: pten=%c dir=%c bs=%c jaw=%c tongue=%c\n",
+            g_hcEnStr[0], g_hcEnStr[1], g_hcEnStr[2], g_hcEnStr[3], g_hcEnStr[4]);
     g_hcMs = now_ms();
-    fprintf(stderr, "gxr_alvr: v%s armed pten@0x%lx + eyedir@0x%lx + face68@0x%lx + jaw@0x%lx + tongue@0x%lx -> %s:%d (UniExpr)%s\n",
+    fprintf(stderr, "gxr_alvr: v%s armed pten@0x%lx + eyedir@0x%lx + face68@0x%lx + jaw@0x%lx + tongue@0x%lx -> %s:%d (UniExpr)%s t=%lld\n",
             GXR_VERSION, pupil_off, eyedir_off, face_off, jaw_off, tongue_off, target, port,
-            g_have_mirror ? " +mirror" : "");
+            g_have_mirror ? " +mirror" : "", g_hcMs);
     if (WINK_GAP > 0.0f)
         fprintf(stderr, "gxr_alvr: wink fold on (gap %.2f, %d ms ramp); --wink-gap 0 disables it\n",
                 (double)WINK_GAP, (int)WINK_MS);
@@ -2325,6 +2675,20 @@ int main(int argc, char **argv) {
         }
     }
     fflush(stderr);
+    /* Seed the CPU/run-queue delta baseline and the max-gap window so the first
+       heartbeat reports the interval since startup instead of "unknown". An
+       unavailable schedstat is stated once here, not repeated every beat. */
+    long long schedCpu0 = -1, schedRun0 = -1;
+    if (sched_sample(&schedCpu0, &schedRun0) == 0) {
+        g_schedCpuNs = schedCpu0;
+        g_schedRunNs = schedRun0;
+        g_schedHave = 1;
+        fprintf(stderr, "gxr_alvr: schedstat available; heartbeat cpu=/runq= are deltas\n");
+    } else {
+        fprintf(stderr, "gxr_alvr: schedstat unavailable at startup; heartbeat cpu=/runq= "
+                        "will report -1 while it stays unreadable\n");
+    }
+    g_hbLastTickMs = now_ms();
     while (!g_stop) {
         /* Poll timeout: the active transmit period while the device is feeding
            us, and the long dormant one when it is not (see idle_now), so an
@@ -2337,9 +2701,15 @@ int main(int argc, char **argv) {
                 /* EAGAIN/EWOULDBLOCK: no data right now, which is normal with a
                    consuming read. EINTR: a signal (the watchdog timer). Both just
                    mean "nothing this tick" -- fall through so the transmit tick
-                   and the health check still run. */
-                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+                   and the health check still run. Anything else is counted before
+                   the loop leaves: it is the only read path for trace_pipe. */
+                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    g_rdErr++;
+                    break;
+                }
             } else if (n > 0) {
+                g_rdCalls++;
+                g_rdBytes += n;
                 size_t start = 0;
                 for (ssize_t i = 0; i < n; i++) {
                     if (buf[i] != '\n') continue;
@@ -2354,15 +2724,25 @@ int main(int argc, char **argv) {
                             g_evCount++;
                             g_quietActive = 0;
                         }
+                    } else {
+                        g_lnOverflow++;
                     }
                     carry = 0; start = (size_t)i + 1;
                 }
                 size_t rem = (size_t)n - start;
-                if (rem >= sizeof(line)) rem = sizeof(line) - 1;
+                if (rem >= sizeof(line)) { rem = sizeof(line) - 1; g_lnOverflow++; }
                 memcpy(line, buf + start, rem); carry = rem;
             }
         }
         long long tnow = now_ms();
+        /* Max inter-iteration gap in this heartbeat window. The watchdog acts at
+           5 s and the heartbeat reports at 15 s, so a 0.2-1 s scheduling stall
+           would otherwise be invisible. Observation only: nothing acts on it. */
+        if (g_hbLastTickMs && tnow > g_hbLastTickMs) {
+            long long lg = tnow - g_hbLastTickMs;
+            if (lg > g_hbMaxGapMs) g_hbMaxGapMs = lg;
+        }
+        g_hbLastTickMs = tnow;
         if (g_printReset) {              /* apply a long-gap reset from the handler */
             g_printReset = 0;
             g_printStartMs = tnow;
@@ -2389,8 +2769,10 @@ int main(int argc, char **argv) {
             g_maintStartMs = now_ms();
             g_maint = 1;
             int hcFlags = health_check();
+            g_maintPhase = MAINT_TARGET;
             refresh_target();
             g_loopTickMs = now_ms();
+            g_maintPhase = MAINT_NONE;
             g_maint = 0;
             g_maintWarned = 0;
 
@@ -2420,20 +2802,37 @@ int main(int argc, char **argv) {
 
         /* Heartbeat, written from the loop itself so it keeps coming even when
            the device says nothing. This is what separates "no data" from
-           "wedged" and "dead" in the log. ev/tx/idle count only OUR probe events
-           (see feed_line). probes=/on= come from the cached health snapshot and
-           hc= is its age, so the line reports a bounded-staleness observation
-           rather than touching tracefs from here. */
+           "wedged" and "dead" in the log. ev/per/ln/rd count only OUR trace
+           lines (see feed_line). probes=/base=/on=/en=/ring= come from the cached
+           health snapshot and hc= is its age, so the line reports a
+           bounded-staleness observation rather than touching tracefs from here.
+           cpu=/runq= are /proc/self/schedstat deltas for this thread (procfs, not
+           tracefs); maxgap is the largest loop gap since the previous beat;
+           sw= is state-write count/max duration (see state_write_note). */
         if (tnow >= nextHb) {
             nextHb = tnow + g_hbMs;
             long long hcAge = g_hcMs ? (tnow - g_hcMs) : -1;
+            long long cpuMs = -1, runMs = -1;
+            (void)sched_delta_ms(&cpuMs, &runMs);
             g_printStartMs = now_ms();
-            fprintf(stderr, "gxr_alvr: hb t=%lld ev=%lld tx=%lld cmp=%lld idle=%lldms probes=%d/5 "
-                            "base=%d/5 on=%d quiet=%d verbose=%d gaps=%d hc=%lldms\n",
-                    tnow, g_evCount, g_txCount, g_computeCount,
+            fprintf(stderr, "gxr_alvr: hb t=%lld ev=%lld "
+                            "per=pten:%lld,dir:%lld,bs:%lld,jaw:%lld,tongue:%lld "
+                            "tx=%lld cmp=%lld idle=%lldms probes=%d/5 base=%d/5 on=%d en=%s "
+                            "ring=%d/%d cpu=%lldms runq=%lldms maxgap=%lldms "
+                            "ln=%lld/%lld/%lld/%lld lost=%lld/%lld rd=%lld/%lld/%lld sw=%lld/%lldms "
+                            "quiet=%d verbose=%d gaps=%d hc=%lldms\n",
+                    tnow, g_evCount,
+                    g_evPer[0], g_evPer[1], g_evPer[2], g_evPer[3], g_evPer[4],
+                    g_txCount, g_computeCount,
                     g_lastDataMs ? (tnow - g_lastDataMs) : -1,
-                    g_hcProbes, g_hcBase, g_hcOn, g_quietCount, g_verbose,
-                    (int)g_longGaps, hcAge);
+                    g_hcProbes, g_hcBase, g_hcOn, g_hcEnStr, g_ringKb, g_ringTotalKb,
+                    cpuMs, runMs, g_hbMaxGapMs,
+                    g_lnTotal, g_lnForeign, g_lnBad, g_lnOverflow,
+                    g_lnLost, g_evLost,
+                    g_rdCalls, g_rdBytes, g_rdErr,
+                    g_stateWrites, g_stateMaxMs,
+                    g_quietCount, g_verbose, (int)g_longGaps, hcAge);
+            g_hbMaxGapMs = 0;
             print_done();
             /* The heartbeat is the liveness proof, so it must reach the log now --
                even if stderr is buffered (it is, while verbose is on). */
