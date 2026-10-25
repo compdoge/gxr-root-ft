@@ -80,7 +80,11 @@ relay_freezer_state() {
 
 monitor_relay() {
   relay_pid=$1
-  relay_cpu_state "$relay_pid" || return
+  if ! relay_cpu_state "$relay_pid"; then
+    echo "gxr-alvr: sampler unavailable (initial process-state read failed)"
+    return
+  fi
+  echo "gxr-alvr: sampler started"
   last_ticks=$relay_ticks
   still=0
   reported=0
@@ -111,9 +115,91 @@ monitor_relay() {
   done
 }
 
+# An Action/WebUI start inherits the Manager's per-app cgroup. setsid does not
+# detach from cgroups. Move only this --loop shell, before it forks the relay and
+# sampler; never move the Manager, alter other controllers, or change the
+# watchdog. The mount and exact app-leaf shape must match before any write.
+unified_group() {
+  [ -r /proc/self/cgroup ] || return 1
+  while IFS=: read -r id controllers group; do
+    if [ "$id" = 0 ] && [ -z "$controllers" ]; then
+      case "$group" in /*) printf '%s\n' "$group"; return 0 ;; esac
+      return 1
+    fi
+  done < /proc/self/cgroup
+  return 1
+}
+
+escape_manager_cgroup() {
+  original=$(unified_group) || {
+    echo "gxr-alvr: cgroup: membership unreadable; using legacy start" >>"$LOG"
+    return 0
+  }
+  case "$original" in
+    /uid_*/pid_*)
+      uid=${original#/uid_}; uid=${uid%%/*}
+      app_pid=${original##*/pid_}
+      case "$uid:$app_pid" in
+        *[!0-9:]*|:*|*:) echo "gxr-alvr: cgroup: unexpected app leaf; using legacy start" >>"$LOG"; return 0 ;;
+      esac
+      ;;
+    *) return 0 ;; # boot or already outside an app leaf
+  esac
+
+  root=/sys/fs/cgroup
+  dest=$root/gxr-alvr
+  # /proc/self/cgroup gives a hierarchy-relative path, not a mount point.
+  # Do not write into an unverified bind mount or a guessed v1 hierarchy.
+  if ! awk '$4=="/" && $5=="/sys/fs/cgroup" && / - cgroup2 / {found=1} END {exit !found}' /proc/self/mountinfo 2>/dev/null ||
+     [ ! -r "$root/cgroup.controllers" ] || [ ! -e "$root/cgroup.procs" ] || [ -L "$dest" ]; then
+    echo "gxr-alvr: cgroup: v2 root not verified; using legacy start" >>"$LOG"
+    return 0
+  fi
+  created=0
+  if [ ! -d "$dest" ]; then
+    if ! mkdir -m 0755 "$dest" 2>/dev/null; then
+      echo "gxr-alvr: cgroup: cannot create relay group; using legacy start" >>"$LOG"
+      return 0
+    fi
+    created=1
+  fi
+  # A reused leaf could have been frozen by something else. Never enter it
+  # unless its own freezer is readable and currently clear.
+  if [ ! -r "$dest/cgroup.freeze" ] ||
+     ! IFS= read -r frozen < "$dest/cgroup.freeze" || [ "$frozen" != 0 ]; then
+    [ "$created" = 1 ] && rmdir "$dest" 2>/dev/null
+    echo "gxr-alvr: cgroup: relay group not thawed; using legacy start" >>"$LOG"
+    return 0
+  fi
+  if [ ! -e "$dest/cgroup.procs" ] ||
+     ! { printf '%s\n' "$$" > "$dest/cgroup.procs"; } 2>/dev/null; then
+    [ "$created" = 1 ] && rmdir "$dest" 2>/dev/null
+    echo "gxr-alvr: cgroup: migration unavailable; using legacy start" >>"$LOG"
+    return 0
+  fi
+  actual=$(unified_group) || actual=unknown
+  if [ "$actual" = /gxr-alvr ]; then
+    echo "gxr-alvr: cgroup: supervisor migrated out of app leaf (verified)" >>"$LOG"
+    return 0
+  fi
+  # A write can succeed but membership verification can fail. Restore this
+  # shell to its original leaf before allowing a legacy start in that case.
+  if [ "$actual" != "$original" ]; then
+    if ! { printf '%s\n' "$$" > "$root$original/cgroup.procs"; } 2>/dev/null ||
+       [ "$(unified_group)" != "$original" ]; then
+      echo "gxr-alvr: cgroup: migration state unknown; not launching relay" >>"$LOG"
+      return 1
+    fi
+  fi
+  [ "$created" = 1 ] && rmdir "$dest" 2>/dev/null
+  echo "gxr-alvr: cgroup: migration not verified; using legacy start" >>"$LOG"
+  return 0
+}
+
 # --loop <bin> <relay args...>: this is the supervisor itself.
 if [ "$1" = "--loop" ]; then
   shift
+  escape_manager_cgroup || exit 1
   delay=2
   lock_fail=0
   while :; do

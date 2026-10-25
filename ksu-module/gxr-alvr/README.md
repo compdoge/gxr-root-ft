@@ -17,7 +17,7 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.3.12 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.3.14 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
 
@@ -55,6 +55,19 @@ the relay, then starts a fresh supervised relay immediately, with no reboot. Use
 it after changing option files or after a dev binary push. **A module update does
 not restart the relay by itself** - tap **Action** (or reboot) after installing a
 new version. The WebUI's *Save & restart* does that for you.
+
+An Action/WebUI start can inherit the Manager's freezable app cgroup. Before
+launching the relay or its sampler, the new supervisor attempts to move only
+itself to a dedicated, non-app cgroup v2 leaf; its children inherit that leaf.
+It checks the exact app-leaf layout, cgroup2 mount and destination freezer,
+then verifies its own membership after the write. A boot start outside the
+app leaf is unchanged.
+If the layout, permissions, or write are unavailable, it logs a short warning
+and uses the previous start path (which may still freeze); it does not move the
+Manager or alter cpuset, CPU, memory, or watchdog policy. If a write leaves its
+membership in an unknown state and cannot be rolled back, it refuses to launch
+the relay. This is a mitigation for a suspected Android freezer pause, not proof
+that the freezer caused the reported gaps or a guarantee against other stalls.
 
 ## Developer options (WebUI)
 
@@ -241,7 +254,9 @@ data. `maxgap=` is the longest interval between main-loop iterations in that
 heartbeat window. A separate supervisor samples process state and symbolic
 `wchan` every 2 seconds, and logs one candidate-stall line after two unchanged
 CPU-tick samples, plus a recovery line. Unchanged ticks alone do **not** prove
-a freezer pause; `freezer=unknown` means the cgroup state could not be read.
+a freezer pause; `freezer=unknown` means the cgroup state could not be read. A
+single `gxr-alvr: sampler started` line (or `sampler unavailable`) confirms
+whether the external sampler began observing each relay instance.
 
 `probes=` and `on=` are the **last health-check snapshot**, not a live read, and
 `hc=` is that snapshot's age in ms (normally at most 3000). Reading the tracefs
@@ -397,11 +412,13 @@ session - which was sized for an old blocking-read stall that no longer exists.
   holder may be the healthy relay that won the start, or one that is stuck, and
   the start path cannot tell them apart. The log line says so - it is never a
   silent stop - and Action or Resume starts a fresh attempt later.
-- **App lifecycle:** a start from the Manager **Action** button or the WebUI runs
-  in a process tree that inherited the Manager's app context; a boot start does
-  not. The `process:` log line records the chain, cgroup and `oom_score_adj` the
-  run actually got, so an exported log answers which one it was. If the link must
-  survive the Manager being backgrounded, prefer the boot start.
+- **App lifecycle:** a start from the Manager **Action** button or the WebUI
+  begins in the Manager's app context; a boot start normally does not. The
+  supervisor attempts the checked cgroup escape described above. The `process:`
+  line records the relay's actual cgroup and `oom_score_adj`, and a `cgroup:`
+  status line reports whether migration succeeded or fell back. If the escape
+  is unavailable and the link must survive the Manager being backgrounded,
+  prefer the boot start.
 - Wire format is fixed: `"UniExpr\0"` + 88 `float32` UE weights + an 11-float eye
   tail (99 floats, 396 B payload, 404 B datagram). Do not change it without
   updating the PC-side module.

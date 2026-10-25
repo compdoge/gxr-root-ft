@@ -64,6 +64,8 @@ sh "$S/supervise.sh" --loop "$S/bin/relaysleep137" >/dev/null 2>&1
 expect "sampled relay preserves rc=137" "0" "$?"
 grep -q 'cpu_ticks_unchanged=.*state=.*wchan=.*freezer=' "$S/tmp/gxr_alvr.log" \
   && ok "supervisor captures bounded external stall context" || bad "supervisor stall sample missing"
+grep -q 'gxr-alvr: sampler started' "$S/tmp/gxr_alvr.log" \
+  && ok "supervisor confirms sampler startup" || bad "sampler startup marker missing"
 grep -q 'relay exit timestamp wall_s=.*rc=137' "$S/tmp/gxr_alvr.log" \
   && ok "supervisor timestamps a relay exit" || bad "supervisor exit timestamp missing"
 grep -q '/proc/\|/data/adb/modules/' "$S/tmp/gxr_alvr.log" \
@@ -121,6 +123,111 @@ wait "$sup5" 2>/dev/null
 grep -q 'relay-stub: started after lock retry' "$S/tmp/gxr_alvr.log" \
   && ok "rc=5 recovers when the lock is released" || bad "rc=5 did not recover after the lock was freed"
 grep -q 'retry 1/3' "$S/tmp/gxr_alvr.log" && ok "rc=5 recovery went through a retry" || bad "rc=5 recovery skipped the retry log"
+
+# The cgroup code is tested as shell functions against a private fake mount.
+# Never run a real cgroup write on the test host. Mock read-back to exercise
+# successful migration, unchanged-on-failure fallback, and failed rollback.
+echo "== cgroup escape =="
+C="$S/cgtest"
+mkdir -p "$C/cgroup" "$C/proc"
+printf '1 0 0:1 / %s rw - cgroup2 cgroup rw\n' "$C/cgroup" > "$C/proc/mountinfo"
+printf '0::/uid_123/pid_456\n' > "$C/proc/cgroup"
+: > "$C/cgroup/cgroup.controllers"
+: > "$C/cgroup/cgroup.procs"
+CGFUNCS=$(sed -n -e '/^unified_group() {/,/^}/p' -e '/^escape_manager_cgroup() {/,/^}/p' "$MOD/supervise.sh" | \
+  sed -e "s|/proc/self/cgroup|$C/proc/cgroup|g" \
+      -e "s|/proc/self/mountinfo|$C/proc/mountinfo|g" \
+      -e "s|/sys/fs/cgroup|$C/cgroup|g")
+eval "$CGFUNCS"
+LOG="$C/log"
+expect "app leaf parser reads exact v2 membership" "/uid_123/pid_456" "$(unified_group)"
+printf '0::/\n' > "$C/proc/cgroup"
+expect "boot group parser reads root" "/" "$(unified_group)"
+
+# The read-back mock uses a file counter because unified_group is called from
+# command substitutions (each of which has a separate shell variable scope).
+cg_reads() {
+  printf '%s\n' "$@" > "$C/reads"
+  printf '0\n' > "$C/count"
+}
+unified_group() {
+  n=$(cat "$C/count")
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$C/count"
+  result=$(sed -n "${n}p" "$C/reads")
+  [ -n "$result" ] || return 1
+  printf '%s\n' "$result"
+}
+cg_reads '/'
+escape_manager_cgroup
+expect "boot start does not create group" "0" "$?"
+[ ! -e "$C/cgroup/gxr-alvr" ] && ok "boot start leaves v2 tree alone" || bad "boot start created group"
+
+cg_reads '/uid_123/pid_456/extra'
+escape_manager_cgroup
+grep -q 'unexpected app leaf; using legacy start' "$LOG" \
+  && ok "unexpected app leaf keeps legacy start" || bad "unexpected leaf was accepted"
+[ ! -e "$C/cgroup/gxr-alvr" ] && ok "unexpected leaf causes no writes" || bad "unexpected leaf created a group"
+
+cg_reads '/uid_123/pid_456'
+printf '1 0 0:1 / %s rw - tmpfs tmpfs rw\n' "$C/cgroup" > "$C/proc/mountinfo"
+escape_manager_cgroup
+grep -q 'v2 root not verified; using legacy start' "$LOG" \
+  && ok "unknown cgroup mount keeps legacy start" || bad "unknown mount was not rejected"
+[ ! -e "$C/cgroup/gxr-alvr" ] && ok "unknown mount causes no writes" || bad "unknown mount created a group"
+printf '1 0 0:1 / %s rw - cgroup2 cgroup rw\n' "$C/cgroup" > "$C/proc/mountinfo"
+
+cg_reads '/uid_123/pid_456' '/gxr-alvr'
+# Real cgroupfs creates cgroup.procs on mkdir; emulate that for a fake mount.
+mkdir() {
+  command mkdir "$@" || return
+  if [ "${*: -1}" = "$C/cgroup/gxr-alvr" ]; then
+    : > "$C/cgroup/gxr-alvr/cgroup.procs"
+    printf '0\n' > "$C/cgroup/gxr-alvr/cgroup.freeze"
+  fi
+}
+escape_manager_cgroup
+unset -f mkdir
+grep -q 'migrated out of app leaf (verified)' "$LOG" \
+  && ok "verified migration launches from non-app leaf" || bad "migration verification missing"
+expect "migration writes only supervisor pid" "$$" "$(cat "$C/cgroup/gxr-alvr/cgroup.procs")"
+
+printf '1\n' > "$C/cgroup/gxr-alvr/cgroup.freeze"
+cg_reads '/uid_123/pid_456'
+escape_manager_cgroup
+grep -q 'relay group not thawed; using legacy start' "$LOG" \
+  && ok "frozen relay group is rejected" || bad "frozen relay group was accepted"
+printf '0\n' > "$C/cgroup/gxr-alvr/cgroup.freeze"
+
+cg_reads '/uid_123/pid_456' '/uid_123/pid_456'
+escape_manager_cgroup
+grep -q 'migration not verified; using legacy start' "$LOG" \
+  && ok "unchanged read-back keeps legacy start" || bad "read-back fallback missing"
+
+rm -f "$C/cgroup/gxr-alvr/cgroup.procs"
+mkdir "$C/cgroup/gxr-alvr/cgroup.procs"
+cg_reads '/uid_123/pid_456'
+escape_manager_cgroup
+grep -q 'migration unavailable; using legacy start' "$LOG" \
+  && ok "write denial keeps legacy start" || bad "write denial fallback missing"
+rmdir "$C/cgroup/gxr-alvr/cgroup.procs"
+: > "$C/cgroup/gxr-alvr/cgroup.procs"
+
+mkdir -p "$C/cgroup/uid_123/pid_456"
+: > "$C/cgroup/uid_123/pid_456/cgroup.procs"
+cg_reads '/uid_123/pid_456' '/unexpected' '/uid_123/pid_456'
+escape_manager_cgroup
+expect "successful rollback keeps legacy start" "0" "$?"
+grep -q 'migration not verified; using legacy start' "$LOG" \
+  && ok "successful rollback is reported" || bad "successful rollback log missing"
+
+: > "$C/cgroup/uid_123/pid_456/cgroup.procs"
+cg_reads '/uid_123/pid_456' '/unexpected' '/unexpected'
+escape_manager_cgroup
+expect "failed rollback aborts before launching" "1" "$?"
+grep -q 'migration state unknown; not launching relay' "$LOG" \
+  && ok "unknown state is logged" || bad "unknown state was not logged"
+expect "rollback writes original leaf only" "$$" "$(cat "$C/cgroup/uid_123/pid_456/cgroup.procs")"
 
 # ------------------------------------------------------------------- webui.sh
 echo "== webui.sh =="
