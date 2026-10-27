@@ -379,7 +379,7 @@ var DEVOPTS = [
   { f:"--pupil-min-conf", d:"0.25", k:"num", t:"Ignore pupil detections whose confidence is below this." },
   { f:"--dil-min", d:"", k:"num", t:"Explicit low end of the dilation range, in the scale the Dilation card shows. Set BOTH --dil-min and --dil-max to freeze the range and ignore the learned values." },
   { f:"--dil-max", d:"", k:"num", t:"Explicit high end of the dilation range. Set BOTH ends to freeze it." },
-  { f:"--wink-gap", d:"0.35", k:"num", t:"Left/right difference in eyes_closed that counts as a wink: the closing eyelid is then driven fully shut, which the raw sensor value under-reports. 0 disables it. Raise it if a wink is missed; lower it if a partial one-eye closure snaps shut." },
+  { f:"--wink-gap", d:"0.35", k:"num", t:"Left/right difference in eyes_closed that counts as a wink: the closing eyelid is then driven fully shut, which the raw sensor value under-reports. 0 disables it. Lower it if a wink is missed; raise it if a partial one-eye closure snaps shut." },
   { f:"--wink-ms", d:"200", k:"num", t:"How long a detected wink takes to close fully, in ms. Lower is snappier, higher is softer." },
   { f:"--tx-hz", d:"60", k:"num", t:"Datagrams per second. Lower it if this stream disturbs Wi-Fi trackers or streaming on your LAN (broadcast is the expensive kind of traffic). A pinned PC IP does not need this." },
   { f:"--gaze-lid-low", d:"0.70", k:"num", t:"An eyelid below this openness counts as narrowed; the gaze is then only trusted while the pupil still looks normal. This is what stops squints shaking the gaze without freezing it when you look down." },

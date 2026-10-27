@@ -44,7 +44,35 @@ Caveats: broadcast reaches every host on the LAN (a second PC running the module
   - `open < GAZE_SOFT_OPEN (0.75)` **and** `pitch > guard` → the lid is narrowed but the pupil still looks normal, which the pupil test cannot see: **smooth much harder** (`GAZE_SOFT_FMIN = 0.35 Hz`) rather than freeze, so a droopy or badly-fitted baseline cannot lock the gaze up;
   - otherwise → normal cutoff `GAZE_FMIN = 1.5 Hz`.
 
-  The pitch guard keeps deep look-down (where openness reads `0.00`) out of both the blink test and the soft band, so the gaze stays responsive while looking down; and because the pupil test is a ratio, brightness cancels. Validated offline on real captures: look-down false positives 48–84% → 0–9%, bright scene 0%, blink recall 100% at 0 frames latency (`results/gaze-reliability-method.md`); a field capture then measured the worst *untouched* jitter at openness 0.65–0.75 (raw p90 ~14°/frame) with the pupil still at 0.94 of baseline — which is what the smoothing band above was added for. The device does none of this — the RE (`results/eye-postprocessing-re.md`) found its own gaze filter reports `FILTER_TYPE_NONE` and there is no lid→gaze gate anywhere — so a partly closed eyelid's corrupted direction used to be forwarded as-is (the "gaze jitters when I squint" report). Tuning: `--gaze-lid-low`, `--gaze-pupil-ratio`, `--gaze-soft-open` (must sit just below the resting openness, or the gaze is permanently laggy), `--gaze-soft-fmin`, `--gaze-smooth-fmin`, `--gaze-smooth-beta`, `--gaze-smooth-dcut`. `--gaze-hold-open` is accepted and ignored (the freeze threshold was removed in v1.3.4) so a `devopts` file carried across an update cannot brick the relay.
+  The pitch guard keeps the blink test and soft band off during deep look-down,
+  where low openness can be face-model pitch contamination rather than a closed
+  lid. The pupil ratio helps distinguish occlusion but does not perfectly cancel
+  brightness: the retained validation had a bright/moderate-down false-positive
+  corner. These are relay heuristics, not the vendor's eye-state contract.
+  AZF3's optional gaze filter defaults to none, but its public gaze path also
+  has eye-state processing and combined-gaze geometry. Raw per-eye tensor gaze
+  is not equivalent to that OpenXR-facing signal. See
+  [the investigation](GAZE-WINK-INVESTIGATION.md).
+
+  **v1.4.0 corrects a time-unit bug:** earlier builds supplied milliseconds to
+  the Hz-based One Euro equations, effectively passing noisy samples through.
+  With seconds, the documented cutoffs now introduce real smoothing and latency.
+  The existing defaults are retained rather than silently retuned; the stronger
+  narrowed-lid smoothing is not yet perceptually validated on a headset.
+  Tuning: `--gaze-lid-low`, `--gaze-pupil-ratio`, `--gaze-soft-open` (keep below
+  resting openness or gaze can be persistently slow), `--gaze-soft-fmin`,
+  `--gaze-smooth-fmin`, `--gaze-smooth-beta`, `--gaze-smooth-dcut`.
+  `--gaze-hold-open` remains accepted and ignored for older option files.
+
+  Filtering advances only for a new sample from that eye, using its own time
+  delta and previous raw sample. Invalid eye indices and non-finite direction
+  components are rejected. An untrusted startup sample does not seed output;
+  once seeded, each eye holds its last good gaze during distrust or direction
+  expiry and reacquires without a large derivative kick. Direction-only loss
+  can therefore leave gaze held while other expressions continue moving.
+  Wink detection uses 20% entry/exit hysteresis and can distrust the closing
+  eye before the eyelid animation completes, subject to the existing pitch
+  guard. These are relay heuristics, not a replica of vendor eye-state logic.
 - **Tongue** — the 5 basic DOFs come from the 68-vector (face 63–67). `TongueRoll` is derived from the 11-D `predicted_local_tongue_expression` (uprobe `0x358a34`) via the exact 11→5 mapper plus a DOF-leak-free calibration axis (`--tongue-extras`, default on). Shape (Flat/Squish) and Twist were dropped after live testing — the 11-D model can't separate them reliably.
 
 Offsets (firmware `I610UEU2AZF3`): face `0x3589f8`, jaw `0xf09aa4`, eyedir `0x4be378`, pupil `0x4bef60`, tongue `0x358a34`.

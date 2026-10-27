@@ -23,6 +23,14 @@ below).
 
 No ALVR. No adb. No terminal.
 
+### v1.4.0
+
+v1.4.0 retains the Manager-start VD-freeze mitigation that the owner reports
+working in v1.3.14. It also corrects gaze-filter timing and addresses wink/squint
+gaze transitions. The offline suite passes 142 checks; the new eye
+behavior has not yet been validated on a headset. See
+[release notes](NOTES-v1.4.0.md).
+
 
 ## Install (normal user)
 

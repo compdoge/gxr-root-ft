@@ -232,6 +232,51 @@ int main(void) {
     if (sc2 == 0)
         bad += check("schedstat deltas are not negative", c2 >= 0 && r2 >= 0);
 
+    /* 15. Direction parsing feeds the per-eye gaze state only for eyes 0/1 and
+           only for finite values. Eye 2 must not be silently applied to the
+           right eye (the old feed_line treated every non-zero index as right). */
+    {
+        int de = -1;
+        float dv[3];
+        bad += check("parse_dir rejects eye index 2",
+                     parse_dir("dir: e=2 x=1065353216 y=0 z=1065353216", &de, dv) == -1);
+        bad += check("parse_dir rejects a wrapping eye index",
+                     parse_dir("dir: e=100000000 x=1065353216 y=0 z=1065353216", &de, dv) == -1);
+        bad += check("parse_dir rejects a non-numeric eye index",
+                     parse_dir("dir: e=garbage x=1065353216 y=0 z=1065353216", &de, dv) == -1);
+        bad += check("parse_dir rejects a non-finite component",
+                     parse_dir("dir: e=0 x=2143289344 y=0 z=1065353216", &de, dv) == -1);
+        bad += check("parse_dir accepts eye 1",
+                     parse_dir("dir: e=1 x=1065353216 y=0 z=1065353216", &de, dv) == 0 &&
+                     de == 1 && dv[0] == 1.0f && dv[2] == 1.0f);
+
+        unsigned lseq = g_eyedirSeq[0], rseq = g_eyedirSeq[1];
+        long long lms = g_eyedirMs[0], rms = g_eyedirMs[1];
+        long long dbad0 = g_lnBad;
+        int fed2 = feed_line("          gxr_alvr-1  [000] ....  1.000000: dir: e=2 "
+                             "x=1065353216 y=0 z=1065353216");
+        bad += check("feed_line rejects eye 2 without touching either eye",
+                     fed2 == 0 && g_lnBad == dbad0 + 1 &&
+                     g_eyedirSeq[0] == lseq && g_eyedirSeq[1] == rseq &&
+                     g_eyedirMs[0] == lms && g_eyedirMs[1] == rms);
+        long long dbad1 = g_lnBad;
+        int fedn = feed_line("          gxr_alvr-1  [000] ....  1.000000: dir: e=0 "
+                             "x=2143289344 y=0 z=1065353216");
+        bad += check("feed_line rejects a non-finite direction",
+                     fedn == 0 && g_lnBad == dbad1 + 1 &&
+                     g_eyedirSeq[0] == lseq && g_eyedirMs[0] == lms);
+        int fedl = feed_line("          gxr_alvr-1  [000] ....  1.000000: dir: e=0 "
+                             "x=1065353216 y=0 z=1065353216");
+        bad += check("feed_line accepts eye 0 and bumps its own timestamp/sequence",
+                     fedl == 1 && g_eyedirSeq[0] == lseq + 1 && g_eyedirMs[0] > 0 &&
+                     g_eyedirSeq[1] == rseq && g_eyedirMs[1] == rms);
+        int fedr = feed_line("          gxr_alvr-1  [000] ....  1.000000: dir: e=1 "
+                             "x=1065353216 y=0 z=1065353216");
+        bad += check("feed_line accepts eye 1 without bumping eye 0 again",
+                     fedr == 1 && g_eyedirSeq[1] == rseq + 1 &&
+                     g_eyedirSeq[0] == lseq + 1);
+    }
+
     printf("selftest_bad=%d\n", bad);
     return bad ? 1 : 0;
 }

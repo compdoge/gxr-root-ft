@@ -17,9 +17,32 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.3.14 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.4.0 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
+
+## v1.4.0
+
+This version retains the v1.3.14 Manager-cgroup escape, which the owner reports
+resolved the VD freeze in testing. That result does not establish that every
+tracking interruption on every device has the same cause.
+
+The new wink/squint work fixes the relay's gaze-filter time units: earlier
+builds combined milliseconds with cutoffs in Hz, so their advertised smoothing
+was effectively bypassed. Real smoothing also means real latency, particularly
+at the existing 0.35 Hz narrowed-lid setting. The wink/squint changes require
+headset validation independently of the already tested VD fix; they are not
+claimed to reproduce the vendor's complete OpenXR eye-state processing.
+
+- Gaze conditioning advances only on a new sample from that eye, uses seconds
+  and previous-raw-sample velocity, and resets the derivative on reacquire.
+- An untrusted first sample cannot seed gaze. Later untrusted or stale samples
+  hold that eye's last good output rather than making both eyes jump to centre.
+  If direction alone stays absent, that gaze stays held until a new sample.
+- Wink detection has a lower release threshold to reduce entry/exit chatter.
+  The raw wink shape can distrust the closing eye before the 200 ms lid-fold
+  animation completes, within the existing narrowed-lid/pitch-guard bounds.
+  Missing face data resets the fold; a gap no longer invents a 100 ms ramp step.
 
 
 ## Option files
@@ -98,10 +121,15 @@ eyelid partly open.
 
 The sender restores it: when one eye is clearly closing while the other stays open
 (that gap is the `--wink-gap`, default 0.35), it drives that eyelid shut over
-`--wink-ms` (default 200). Both eyes closing (a blink) or both narrowing (a
-squint) show no left/right gap, so nothing is folded for them - which is what makes
-this different from the old unconditional fold that used to saturate squints.
+`--wink-ms` (default 200). Both eyes closing (a blink) or narrowing together
+(a squint) normally have a smaller left/right gap, which avoids the old
+unconditional fold that saturated squints. This distinction is heuristic;
+asymmetric squints and individual fit can still overlap the wink threshold.
 `--wink-gap 0` disables the fold.
+
+In v1.4.0, a detected wink releases below 80% of the entry gap (0.28 with the
+default 0.35 entry), rather than toggling on every crossing of the same
+threshold. This is a relay heuristic, not a recovered vendor threshold.
 
 ### The dilation range
 

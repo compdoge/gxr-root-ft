@@ -454,6 +454,23 @@ else
       bad "relay selftest harness failed to compile"
       sed 's/^/    /' "$ROOT/cc2.log"
     fi
+
+    # Portable pure-math/state tests: no Android headers, fake clock. This is
+    # the test that can also be built by any host C compiler outside modtest.
+    TOOLS_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+    if "$CC_BIN" -O2 -Wall -Wextra -o "$ROOT/gaze_math_selftest" \
+        "$TOOLS_DIR/gaze_math_selftest.c" -lm 2>"$ROOT/cc3.log"; then
+      ok "gaze math selftest compiles"
+      gout=$("$ROOT/gaze_math_selftest" 2>"$ROOT/gaze_math_selftest.err")
+      rc_gaze=$?
+      expect "gaze math selftest passes" "0" "$rc_gaze"
+      printf '%s\n' "$gout" | grep -q '^gaze_selftest_bad=0$' \
+        && ok "gaze math selftest reports zero failures" \
+        || bad "gaze math selftest failures: $gout"
+    else
+      bad "gaze math selftest failed to compile"
+      sed 's/^/    /' "$ROOT/cc3.log"
+    fi
   else
     echo "  SKIP  host C build (no cc/gcc on PATH)"
   fi
