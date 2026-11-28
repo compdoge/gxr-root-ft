@@ -202,6 +202,11 @@ that the rebuilt binary is the one running.
 - Uprobe offsets are **firmware-specific** (developed on Galaxy XR `SM-I610`,
   firmware `I610UEU2AZF3`); the four optional probes fail soft, while the pupil
   probe (`pten`) is mandatory and an arm failure exits `rc=3`.
+- **AZJ2 (`I610UES3AZJ2`, 2026-10):** checked offline only. Both probed plugins,
+  and all 58 `libperception*` libraries in `/vendor/lib64`, are byte-identical
+  (same SHA-256) to AZF3, so the same offsets apply with no port. Compared
+  against the J2 firmware package, not a live J2 headset; root on J2 is still
+  required and not covered here.
 - The sender refuses to start a second copy (`flock`) and self-heals if tracefs is
   cleared under it. A read failure is reported as unknown, never as missing
   probes; clearing the device-wide uprobe set (which also drops other tools'

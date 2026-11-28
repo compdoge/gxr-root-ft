@@ -433,6 +433,9 @@ session - which was sized for an old blocking-read stall that no longer exists.
 
 - Uprobe offsets are **firmware-specific** (firmware `I610UEU2AZF3`); the sender
   fails soft per probe if the firmware changes.
+- AZJ2 (`I610UES3AZJ2`): the probed vendor plugins are byte-identical to AZF3
+  (checked offline against the J2 firmware package), so the same offsets apply.
+  Not yet confirmed on a live J2 headset.
 - The relay refuses to start a second copy (flock at
   `/data/local/tmp/gxr_alvr.lock`) and self-heals if tracefs is cleared under it.
 - The relay never blocks on I/O: `trace_pipe` is read non-blocking, and the UDP
