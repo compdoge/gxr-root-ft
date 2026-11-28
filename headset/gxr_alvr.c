@@ -63,7 +63,7 @@
 
 /* Reported in the startup log and by --version, so the running build is always
    identifiable (avoids "is the new binary actually live?" confusion). */
-#define GXR_VERSION "1.4.0"
+#define GXR_VERSION "1.4.1"
 
 #define TRACE "/sys/kernel/tracing"
 /* Per-CPU trace ring buffer. About 330 events/s can be roughly 20 KB/s of
@@ -228,12 +228,39 @@ static float PUPIL_SMOOTH_MS = 350.0f;    /* per-eye low-pass time constant (ms)
    therefore just gets smoothed much harder -- not frozen -- which is safe for a
    droopy or badly fitted baseline (a freeze there would lock the gaze up). */
 
-/* The One Euro implementation lives in gaze_state.h and takes dt in SECONDS;
-   these cutoffs are Hz and keep their shipped values. The old local loop passed
-   milliseconds, which made alpha ~0.99 instead of ~0.13 at 16 ms. */
-static float GAZE_FMIN = 1.5f;      /* One Euro min cutoff while the eye is trusted (Hz) */
-static float GAZE_BETA = 0.01f;     /* One Euro speed coefficient */
-static float GAZE_DCUT = 1.0f;      /* One Euro derivative cutoff (Hz) */
+/* The One Euro implementation lives in gaze_state.h and takes dt in SECONDS.
+   The old local loop passed milliseconds, which made alpha ~0.99 (almost no
+   smoothing). v1.4.0 fixed the units but kept the old cutoffs, which had only
+   ever been tuned against that near-passthrough filter: 1.5 Hz with a beta of
+   0.01 is a plain 1.5 Hz low-pass (90% of a 15 deg saccade after ~250 ms), and
+   0.35 Hz in the narrowed-lid band took ~1 s. Users reported gaze as "super
+   smoothed" / "slow motion". v1.4.1 retunes for the units the filter really has:
+   a direction component moves ~7 units/s in a fast saccade (the raw vector is
+   not unit length, z ~ 2), so beta 2 with a 4 Hz derivative cutoff opens the
+   cutoff to ~15 Hz during a saccade while a still eye stays at the 4 Hz floor.
+   Offline step/noise simulation at 30 and 60 Hz: 90% of a 15 deg saccade in
+   ~33 ms (was ~250 ms) with 1 deg rms input noise reduced to ~0.5-0.6 deg. */
+static float GAZE_FMIN = 4.0f;      /* One Euro min cutoff while the eye is trusted (Hz) */
+static float GAZE_BETA = 2.0f;      /* One Euro speed coefficient (per direction unit/s) */
+static float GAZE_DCUT = 4.0f;      /* One Euro derivative cutoff (Hz) */
+/* Blink handling (v1.4.1), see gaze_state.h gxr_gaze_rollback(). */
+static float GAZE_ROLLBACK_MS = 100.0f; /* hold the output from this long before a
+                                           blink was detected, not the corrupted
+                                           onset frame; 0 = off */
+static float GAZE_SETTLE_MS = 0.0f;     /* after a blink/hold, keep holding until
+                                           trusted samples have arrived this long.
+                                           Off by default: replaying field logs, 80 ms
+                                           made post-blink vergence error slightly
+                                           worse, not better. */
+static float GAZE_MAX_CONV = 20.0f;     /* deg; left/right convergence limit applied
+                                           ONLY around blinks/squints (see below),
+                                           never to a deliberate cross-eye with open
+                                           eyes; 0 = off */
+static float GAZE_MAX_DIV = 6.0f;       /* deg; divergence limit, same window; 0 = off */
+static float GAZE_VERG_WINDOW_MS = 250.0f; /* the limit stays on this long after an eye
+                                           was last untrusted, narrowed or held: field
+                                           logs show post-reopen vergence error stays
+                                           elevated for ~4 frames at 60 ms */
 static float GAZE_BLINK_SHUT = 0.15f;   /* openness below this = the lid is shut */
 static float GAZE_PITCH_GUARD = -20.0f; /* deg; below this we are looking down, so
                                            eyes_closed is pitch-contaminated and the
@@ -247,7 +274,13 @@ static float GAZE_SOFT_OPEN = 0.75f;    /* openness below which the lid is "narr
                                            see mild narrowing). Must sit just below the
                                            eye's resting openness, or the gaze is
                                            permanently laggy. */
-static float GAZE_SOFT_FMIN = 0.35f;    /* One Euro cutoff used in that band (Hz) */
+static float GAZE_SOFT_FMIN = 1.0f;     /* One Euro min cutoff used in that band (Hz).
+                                           v1.4.0 used 0.35 Hz with no usable speed
+                                           term: ~1 s to follow a saccade. */
+static float GAZE_SOFT_BETA = 0.5f;     /* speed coefficient in that band: a quarter
+                                           of the normal one, so squint jitter is
+                                           still roughly halved (6 -> ~3 deg rms in
+                                           simulation) but a saccade lands in ~200 ms */
 #define GAZE_PUPIL_BASE_OPEN 0.85f /* only frames at least this open seed the pupil baseline */
 #define GAZE_PUPIL_WIN_MS 60000    /* rolling window for that baseline */
 #define GAZE_PUPIL_PCT 0.90f       /* P90 (robust to the occasional junk fit) */
@@ -620,14 +653,23 @@ static void log_process_context(void) {
    +x right, +y DOWN, +z forward, so yaw = atan2(x,z) (+ = look right) and
    pitch = atan2(-yDown,z) (+ = look up). Defaults (swap=0, no inversion) send
    yaw->Gaze.x, pitch->Gaze.y, which is the verified-correct mapping. */
-static void gaze_map(const float d[3], float *gx, float *gy) {
-    float yaw = atan2f(d[0], d[2]);      /* + = look right */
-    float pitch = atan2f(-d[1], d[2]);   /* + = look up (device +y is down) */
+static void gaze_angles(const float d[3], float *yaw, float *pitch) {
+    *yaw = atan2f(d[0], d[2]);           /* + = look right */
+    *pitch = atan2f(-d[1], d[2]);        /* + = look up (device +y is down) */
+}
+
+static void gaze_map_angles(float yaw, float pitch, float *gx, float *gy) {
     float x = g_swap ? pitch : yaw;
     float y = g_swap ? yaw : pitch;
     if (g_inv_x) x = -x;
     if (g_inv_y) y = -y;
     *gx = x; *gy = y;
+}
+
+static void gaze_map(const float d[3], float *gx, float *gy) {
+    float yaw, pitch;
+    gaze_angles(d, &yaw, &pitch);
+    gaze_map_angles(yaw, pitch, gx, gy);
 }
 
 /* ---- self-heal: something else (a capture script / another tool) may clear
@@ -1252,6 +1294,7 @@ static long long g_eyedirMs[2];      /* arrival time of the newest raw direction
 static unsigned g_eyedirSeq[2];      /* accepted raw direction samples */
 static unsigned g_gazeSeq[2];        /* newest sample consumed by the filter */
 static gxr_gaze_eye g_gazeEye[2];    /* filtered/held per-eye output + derivative */
+static long long g_gazeGlitchMs[2];  /* last time each eye was untrusted/narrowed/held */
 static float g_det[MAX_DET][6]; static float g_det_conf[MAX_DET];
 static long long g_det_ms[MAX_DET]; static int g_det_ok[MAX_DET];
 static long long g_pupil_ms;
@@ -2148,22 +2191,41 @@ static void compute_and_send(void) {
                    often than the eye probe produces a new direction). */
                 double nominal = (double)at_least(tx_period_ms(), COMPUTE_PERIOD_MS) / 1000.0;
                 double sample_t = (double)g_eyedirMs[e] / 1000.0;
-                (void)gxr_gaze_eye_sample(&g_gazeEye[e], d, sample_t,
-                                          !untrust, nominal,
-                                          soft ? (double)GAZE_SOFT_FMIN : (double)GAZE_FMIN,
-                                          (double)GAZE_DCUT, (double)GAZE_BETA);
+                (void)gxr_gaze_eye_sample_ex(&g_gazeEye[e], d, sample_t,
+                                             !untrust, nominal,
+                                             soft ? (double)GAZE_SOFT_FMIN : (double)GAZE_FMIN,
+                                             (double)GAZE_DCUT,
+                                             soft ? (double)GAZE_SOFT_BETA : (double)GAZE_BETA,
+                                             (double)GAZE_ROLLBACK_MS / 1000.0,
+                                             (double)GAZE_SETTLE_MS / 1000.0);
                 g_gazeSeq[e] = g_eyedirSeq[e];
             }
+            if (untrust || soft) g_gazeGlitchMs[e] = now;
         }
     }
+    for (int e = 0; e < 2; e++)
+        if (g_gazeEye[e].held) g_gazeGlitchMs[e] = now;
 
     /* Emit every eye that has a good output, including one that just went
        stale and one whose newest sample was untrusted. Previously total
        direction expiry zeroed the tail, and untrusted startup could seed noise. */
+    float eyaw[2], epitch[2];
+    for (int e = 0; e < 2; e++)
+        if (g_gazeEye[e].have_out)
+            gaze_angles(g_gazeEye[e].out, &eyaw[e], &epitch[e]);
+    /* Vergence limit on the true yaw, before any swap/invert mapping, and only
+       while a blink/squint glitch is possible: a one-eye glitch at a blink edge
+       or squint can no longer cross or splay the avatar, while open eyes
+       (including a deliberate cross-eye) pass through untouched. */
+    if (g_gazeEye[0].have_out && g_gazeEye[1].have_out &&
+        gxr_gaze_glitch_window(now, g_gazeGlitchMs, (long long)GAZE_VERG_WINDOW_MS))
+        (void)gxr_gaze_verg_clamp(&eyaw[0], &eyaw[1],
+                                  GAZE_MAX_CONV * 0.01745329252f,
+                                  GAZE_MAX_DIV * 0.01745329252f);
     for (int e = 0; e < 2; e++) {
         if (!g_gazeEye[e].have_out) continue;
         float gx, gy;
-        gaze_map(g_gazeEye[e].out, &gx, &gy);
+        gaze_map_angles(eyaw[e], epitch[e], &gx, &gy);
         if (e == 0) { tail[T_LPitch] = gx; tail[T_LYaw] = gy; }
         else        { tail[T_RPitch] = gx; tail[T_RYaw] = gy; }
     }
@@ -2326,10 +2388,20 @@ static void usage(FILE *f, const char *argv0) {
         "                         baseline counts as occluded (default 0.55)\n"
         "  --gaze-soft-open <f>   below this openness the gaze is smoothed much harder\n"
         "                         (default 0.75; must sit below the resting openness)\n"
-        "  --gaze-soft-fmin <f>   the cutoff used in that band, Hz (default 0.35)\n"
-        "  --gaze-smooth-fmin <f> One Euro gaze filter min cutoff Hz (default 1.5)\n"
-        "  --gaze-smooth-beta <f> One Euro speed coefficient (default 0.01)\n"
-        "  --gaze-smooth-dcut <f> One Euro derivative cutoff Hz (default 1.0)\n"
+        "  --gaze-soft-fmin <f>   the min cutoff used in that band, Hz (default 1.0)\n"
+        "  --gaze-soft-beta <f>   the speed coefficient used in that band (default 0.5)\n"
+        "  --gaze-smooth-fmin <f> One Euro gaze filter min cutoff Hz (default 4.0)\n"
+        "  --gaze-smooth-beta <f> One Euro speed coefficient (default 2.0)\n"
+        "  --gaze-smooth-dcut <f> One Euro derivative cutoff Hz (default 4.0)\n"
+        "  --gaze-blink-rollback-ms <f>  on a blink, hold the gaze from this long\n"
+        "                         before it was detected (default 100; 0 = off)\n"
+        "  --gaze-reopen-ms <f>   keep holding this long after the eye is trusted\n"
+        "                         again (default 0 = off)\n"
+        "  --gaze-max-converge <f>  deg; cross-eye limit around blinks/squints only\n"
+        "                         (default 20; 0 = off). Open eyes are never limited\n"
+        "  --gaze-max-diverge <f> deg; outward limit, same window (default 6; 0 = off)\n"
+        "  --gaze-verg-window-ms <f>  how long that limit stays on after a blink,\n"
+        "                         squint or hold (default 250)\n"
         "  --pupil-offset <hex> --eye-dir-offset <hex>\n"
         "  --face-bs-offset <hex> --jaw-offset <hex> --tongue-offset <hex>\n"
         "  --eye-plugin <path> --face-plugin <path>\n",
@@ -2482,6 +2554,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--gaze-pupil-ratio") && i + 1 < argc) GAZE_PUPIL_RATIO = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--gaze-soft-open") && i + 1 < argc) GAZE_SOFT_OPEN = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--gaze-soft-fmin") && i + 1 < argc) GAZE_SOFT_FMIN = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-soft-beta") && i + 1 < argc) GAZE_SOFT_BETA = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-blink-rollback-ms") && i + 1 < argc) GAZE_ROLLBACK_MS = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-reopen-ms") && i + 1 < argc) GAZE_SETTLE_MS = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-max-converge") && i + 1 < argc) GAZE_MAX_CONV = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-max-diverge") && i + 1 < argc) GAZE_MAX_DIV = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--gaze-verg-window-ms") && i + 1 < argc) GAZE_VERG_WINDOW_MS = strtof(argv[++i], NULL);
         /* Accepted and ignored (removed in v1.3.4): the openness-only freeze gate was
            replaced by the blink/pupil trust rule. Still parseable so a devopts file
            carried across the update cannot brick the relay. */

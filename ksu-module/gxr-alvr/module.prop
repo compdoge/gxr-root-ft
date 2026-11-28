@@ -1,6 +1,6 @@
 id=gxr-alvr
-name=Galaxy XR face tracking relay
-version=v1.4.0
-versionCode=36
+name=Galaxy XR Face & Eye Tracking
+version=v1.4.1
+versionCode=37
 author=komp
-description=Starts the Galaxy XR perception relay (gxr_alvr) as root at boot (and on late-load). Auto-connects to the PC by broadcasting the full UE parameter set (incl. TongueRoll) on UDP 41463 (no PC setup needed); set the PC's IP from the Manager WebUI (module page) or the pc/port files. Wire format: one ALVR "UniExpr" record.
+description=Streams Galaxy XR face and per-eye tracking to VRCFaceTracking on your PC for VRChat. Requires the VRCFT-ALVR-UE module, not ALVR. Broadcasts on UDP 41463 by default; use the KernelSU WebUI to set a PC IP, pause tracking, or tune gaze.

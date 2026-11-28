@@ -17,9 +17,28 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.4.0 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.4.1 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
+
+## v1.4.1
+
+v1.4.0's corrected filter kept cutoffs that had only been tuned against the old,
+almost unsmoothed filter, so gaze lagged: about 250 ms to follow a quick eye
+movement, and about 1 s in the narrowed-lid band. v1.4.1 changes:
+
+- New defaults: `--gaze-smooth-fmin 4`, `--gaze-smooth-beta 2`,
+  `--gaze-smooth-dcut 4`; narrowed lid `--gaze-soft-fmin 1` with the new
+  `--gaze-soft-beta 0.5`.
+- `--gaze-blink-rollback-ms 100`: a blink holds the gaze from before the
+  corrupted onset frame.
+- `--gaze-max-converge 20` / `--gaze-max-diverge 6` limit the eyes only during
+  blinks, squints and holds, and for `--gaze-verg-window-ms 250` after; open
+  eyes are never limited.
+- `--gaze-reopen-ms` (default 0, off) is experimental.
+
+Options you saved yourself in the WebUI still override these defaults. See
+`NOTES-v1.4.1.md` in the repo.
 
 ## v1.4.0
 

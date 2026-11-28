@@ -23,13 +23,17 @@ below).
 
 No ALVR. No adb. No terminal.
 
-### v1.4.0
+### v1.4.1
 
-v1.4.0 retains the Manager-start VD-freeze mitigation that the owner reports
-working in v1.3.14. It also corrects gaze-filter timing and addresses wink/squint
-gaze transitions. The offline suite passes 142 checks; the new eye
-behavior has not yet been validated on a headset. See
-[release notes](NOTES-v1.4.0.md).
+v1.4.1 makes eye tracking responsive again. v1.4.0 corrected the gaze-filter
+timing but kept the old cutoffs, so gaze became heavily smoothed and laggy,
+especially while squinting or smiling. v1.4.1 retunes the defaults so fast eye
+movements are followed almost immediately while still eyes stay steady. Blinks
+now hold the gaze from just before the eyelid started to close, so the eyes no
+longer freeze cross-eyed. During blinks and squints there is also a cross-eye
+limit; with open eyes, crossing your eyes on purpose is not limited. The offline
+suite passes 142 checks. These changes have not yet been validated on a headset.
+See [release notes](NOTES-v1.4.1.md) ([v1.4.0](NOTES-v1.4.0.md)).
 
 
 ## Install (normal user)

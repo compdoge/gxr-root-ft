@@ -295,6 +295,141 @@ int main(void) {
     check("wink ramp release is bounded",
           gxr_gaze_wink_boost(0.08f, 0, 16.0, 200.0) == 0.0f);
 
+    /* 14. v1.4.1 blink-onset rollback: the first untrusted sample holds the
+           output from >= rollback_s earlier, not the corrupted onset frame. */
+    {
+        gxr_gaze_eye eye;
+        gxr_gaze_eye_init(&eye);
+        float v[3];
+        const double dt = 1.0 / 30.0;
+        int k = 0;
+        for (; k < 10; k++) {          /* steady at x = 0 */
+            one_x(v, 0.0f);
+            (void)gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        }
+        one_x(v, 0.5f);                /* corrupted onset frame, still trusted */
+        (void)gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        check("onset frame moved the output", eye.out[0] > 0.05f);
+        one_x(v, 0.9f);                /* blink detected */
+        int r = gxr_gaze_eye_sample_ex(&eye, v, k * dt, 0, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        check("blink sample is untrusted", r == 0 && eye.held);
+        check("rollback holds the pre-onset output", near(eye.out[0], 0.0, 1e-6));
+        for (int j = 0; j < 5; j++, k++)
+            (void)gxr_gaze_eye_sample_ex(&eye, v, k * dt, 0, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        check("rolled-back output stays held", near(eye.out[0], 0.0, 1e-6));
+
+        /* 15. Reopen settle: the first ~80 ms of trusted samples stay held. */
+        one_x(v, 0.6f);                /* junk right after reopen */
+        r = gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        check("first reopen sample is settling", r == 3 && eye.held);
+        check("settling keeps the held output", near(eye.out[0], 0.0, 1e-6));
+        one_x(v, 0.05f);
+        r = gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        check("second reopen sample (33 ms) still settling", r == 3);
+        r = gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        r = gxr_gaze_eye_sample_ex(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0, 0.1, 0.08);
+        k++;
+        check("tracking resumes after the settle window", r == 1 && !eye.held);
+        check("resume moves toward the new sample, not the junk",
+              eye.out[0] > 0.0f && eye.out[0] <= 0.05f + 1e-6f);
+    }
+
+    /* 16. Rollback/settle 0 reproduces the v1.4.0 entry point exactly. */
+    {
+        gxr_gaze_eye a, b;
+        gxr_gaze_eye_init(&a);
+        gxr_gaze_eye_init(&b);
+        float v[3];
+        int same = 1;
+        for (int k = 0; k < 40; k++) {
+            one_x(v, (float)((k * 37) % 11) * 0.03f);
+            int tr = (k % 9) != 4;
+            int ra = gxr_gaze_eye_sample(&a, v, k * 0.016, tr, 0.016, 1.5, 1.0, 0.01);
+            int rb = gxr_gaze_eye_sample_ex(&b, v, k * 0.016, tr, 0.016, 1.5, 1.0, 0.01, 0.0, 0.0);
+            if (ra != rb || a.out[0] != b.out[0] || a.held != b.held) same = 0;
+        }
+        check("rollback/settle off matches the v1.4.0 path", same);
+    }
+
+    /* 17. Retuned defaults follow a saccade quickly and still damp noise. */
+    {
+        gxr_gaze_eye eye;
+        gxr_gaze_eye_init(&eye);
+        float v[3];
+        const double dt = 1.0 / 30.0;
+        const float target = 0.52f;    /* ~15 deg at z ~ 2 */
+        for (int k = 0; k < 10; k++) {
+            one_x(v, 0.0f);
+            (void)gxr_gaze_eye_sample(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0);
+        }
+        one_x(v, target);
+        (void)gxr_gaze_eye_sample(&eye, v, 10 * dt, 1, dt, 4.0, 4.0, 2.0);
+        (void)gxr_gaze_eye_sample(&eye, v, 11 * dt, 1, dt, 4.0, 4.0, 2.0);
+        check("new defaults reach 90% of a 15 deg saccade in 2 samples",
+              eye.out[0] >= 0.9f * target);
+        gxr_gaze_eye old;
+        gxr_gaze_eye_init(&old);
+        for (int k = 0; k < 10; k++) {
+            one_x(v, 0.0f);
+            (void)gxr_gaze_eye_sample(&old, v, k * dt, 1, dt, 1.5, 1.0, 0.01);
+        }
+        one_x(v, target);
+        (void)gxr_gaze_eye_sample(&old, v, 10 * dt, 1, dt, 1.5, 1.0, 0.01);
+        (void)gxr_gaze_eye_sample(&old, v, 11 * dt, 1, dt, 1.5, 1.0, 0.01);
+        check("v1.4.0 defaults were the slow ones (documents the regression)",
+              old.out[0] < 0.6f * target);
+
+        /* +/- alternating jitter on a still eye stays well below the input. */
+        gxr_gaze_eye_init(&eye);
+        double acc = 0.0;
+        for (int k = 0; k < 120; k++) {
+            one_x(v, (k & 1) ? 0.035f : -0.035f);   /* ~1 deg */
+            (void)gxr_gaze_eye_sample(&eye, v, k * dt, 1, dt, 4.0, 4.0, 2.0);
+            if (k >= 60) acc += fabs((double)eye.out[0]);
+        }
+        check("new defaults damp frame-to-frame jitter", acc / 60.0 < 0.6 * 0.035);
+    }
+
+    /* 18. Vergence limit. */
+    {
+        const float d = 0.01745329252f;
+        float l = 15.0f * d, r = -15.0f * d;    /* 30 deg crossed */
+        check("cross-eye beyond the limit is clamped",
+              gxr_gaze_verg_clamp(&l, &r, 20.0f * d, 6.0f * d) == 1);
+        check("clamped vergence equals the limit", near(l - r, 20.0f * d, 1e-5));
+        check("clamp keeps the shared direction", near(l + r, 0.0, 1e-6));
+        l = 12.0f * d; r = 10.0f * d;           /* 2 deg, normal */
+        check("normal vergence untouched",
+              gxr_gaze_verg_clamp(&l, &r, 20.0f * d, 6.0f * d) == 0 &&
+              l == 12.0f * d && r == 10.0f * d);
+        l = -5.0f * d; r = 5.0f * d;            /* 10 deg diverged */
+        (void)gxr_gaze_verg_clamp(&l, &r, 20.0f * d, 6.0f * d);
+        check("divergence clamped to its limit", near(l - r, -6.0f * d, 1e-5));
+        l = 15.0f * d; r = -15.0f * d;
+        check("limit 0 disables the clamp",
+              gxr_gaze_verg_clamp(&l, &r, 0.0f, 0.0f) == 0);
+        l = NAN; r = 0.0f;
+        check("non-finite yaw is left alone",
+              gxr_gaze_verg_clamp(&l, &r, 20.0f * d, 6.0f * d) == 0);
+    }
+
+    /* 19. The vergence limit is gated to blink/squint windows. */
+    {
+        long long g[2] = { 0, 0 };
+        check("no glitch ever: limit off", !gxr_gaze_glitch_window(10000, g, 250));
+        g[1] = 9800;
+        check("inside the window after a glitch: limit on", gxr_gaze_glitch_window(10000, g, 250));
+        check("window edge is inclusive", gxr_gaze_glitch_window(10050, g, 250));
+        check("past the window (open eyes): limit off", !gxr_gaze_glitch_window(10051, g, 250));
+        g[0] = 20000; g[1] = 0;
+        check("a future/backwards stamp is not a glitch", !gxr_gaze_glitch_window(10000, g, 250));
+    }
+
     printf("gaze_selftest_bad=%d\n", failures);
     return failures ? 1 : 0;
 }

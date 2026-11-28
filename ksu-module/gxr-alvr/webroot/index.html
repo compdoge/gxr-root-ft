@@ -385,8 +385,15 @@ var DEVOPTS = [
   { f:"--gaze-lid-low", d:"0.70", k:"num", t:"An eyelid below this openness counts as narrowed; the gaze is then only trusted while the pupil still looks normal. This is what stops squints shaking the gaze without freezing it when you look down." },
   { f:"--gaze-pupil-ratio", d:"0.55", k:"num", t:"A pupil below this fraction of the eye's own recent size counts as covered by the lid. Lower = trusts the gaze more; higher = freezes it sooner." },
   { f:"--gaze-soft-open", d:"0.75", k:"num", t:"Below this openness the lid is narrowed and the gaze is smoothed much harder (not frozen). Must sit just below your resting openness: raise it if squints still shake, lower it if normal blinking feels laggy." },
-  { f:"--gaze-soft-fmin", d:"0.35", k:"num", t:"How hard that narrowed-lid smoothing is, in Hz. Lower = steadier but laggier." },
-  { f:"--gaze-smooth-fmin", d:"1.5", k:"num", t:"Gaze filter cutoff (Hz) while the eye is trusted. Higher = snappier but noisier; lower = steadier but laggier." }
+  { f:"--gaze-soft-fmin", d:"1.0", k:"num", t:"How hard that narrowed-lid smoothing is, in Hz. Lower = steadier but laggier." },
+  { f:"--gaze-soft-beta", d:"0.5", k:"num", t:"How much fast eye movements bypass the narrowed-lid smoothing. Higher = saccades land sooner while squinting; lower = steadier." },
+  { f:"--gaze-smooth-fmin", d:"4.0", k:"num", t:"Gaze filter cutoff (Hz) while the eye is still. Higher = snappier but noisier; lower = steadier but laggier." },
+  { f:"--gaze-smooth-beta", d:"2.0", k:"num", t:"How much fast eye movements bypass the gaze smoothing. Higher = quicker saccades; 0 = plain low-pass (very laggy)." },
+  { f:"--gaze-blink-rollback-ms", d:"100", k:"num", t:"On a blink, hold the gaze from this long before the blink was detected. Stops the eyes freezing cross-eyed on the frame where the lid starts to close. 0 = off." },
+  { f:"--gaze-reopen-ms", d:"0", k:"num", t:"Experimental: after a blink, keep the gaze held this many ms once the eye is trusted again, skipping the noisy first frames. 0 = off." },
+  { f:"--gaze-max-converge", d:"20", k:"num", t:"Cross-eye limit in degrees, applied only around blinks and squints, so a glitch there cannot cross the eyes. Crossing your eyes on purpose with them open is never limited. 0 = off." },
+  { f:"--gaze-max-diverge", d:"6", k:"num", t:"Limit in degrees on the eyes pointing outward, in the same blink/squint window. 0 = off." },
+  { f:"--gaze-verg-window-ms", d:"250", k:"num", t:"How long the blink/squint eye limits stay on after a blink, squint or tracking hold, in ms." }
 ];
 
 /* Firmware-specific probes, kept so the module can follow a firmware change
