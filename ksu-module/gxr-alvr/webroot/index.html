@@ -169,6 +169,19 @@ var BUSY = false;
 
 function $(id) { return document.getElementById(id); }
 
+/* Unsaved edits per card (0 = the fields show what is saved). A refresh leaves
+   an edited card's fields alone, and any edit removes the "Saved" messages so
+   they never sit next to values that are not saved. */
+var DIRTY = { conn: 0, dev: 0, dil: 0 };
+
+function edited(card) {
+  DIRTY[card]++;
+  ["save-result", "dev-result", "dil-result"].forEach(function (id) {
+    $(id).textContent = "";
+    $(id).className = "hint";
+  });
+}
+
 /* KernelSU module WebUI bridge (classic tiann API, same as the `kernelsu` npm
    library): ksu.exec(command, optionsJson, callbackName), and the named global
    is invoked with (errno, stdout, stderr). */
@@ -230,8 +243,10 @@ function applyDilState(s) {
   $("dil-state").className = "pill" + (locked && !paused ? " ok" : (paused ? " warn" : ""));
   /* Prefill the hand-entry fields with the range in force, so editing it starts
      from the current numbers instead of a blank sheet. */
-  if (document.activeElement !== $("dil-min")) $("dil-min").value = have ? lo.toFixed(3) : "";
-  if (document.activeElement !== $("dil-max")) $("dil-max").value = have ? hi.toFixed(3) : "";
+  if (!DIRTY.dil) {
+    if (document.activeElement !== $("dil-min")) $("dil-min").value = have ? lo.toFixed(3) : "";
+    if (document.activeElement !== $("dil-max")) $("dil-max").value = have ? hi.toFixed(3) : "";
+  }
   $("btn-dil-lock").disabled = paused || locked || !have;
   $("btn-dil-unlock").disabled = paused || !locked;
   $("btn-dil-reset").disabled = paused || (!have && !locked);
@@ -277,11 +292,13 @@ function refresh(silent) {
     $("bridge").textContent = "root ok";
     $("bridge").className = "pill ok";
     var s = parseKV(r.stdout);
-    if (document.activeElement !== $("pc")) $("pc").value = s.pc || "";
-    if (document.activeElement !== $("port")) $("port").value = s.port || "41463";
-    $("tongue").checked = (s.tongue !== "0");           /* file absent == on */
-    $("verbose").checked = (s.verbose === "1");
-    loadDev(s.devopts);
+    if (!DIRTY.conn) {
+      if (document.activeElement !== $("pc")) $("pc").value = s.pc || "";
+      if (document.activeElement !== $("port")) $("port").value = s.port || "41463";
+      $("tongue").checked = (s.tongue !== "0");         /* file absent == on */
+      $("verbose").checked = (s.verbose === "1");
+    }
+    if (!DIRTY.dev) loadDev(s.devopts);
     $("s-armed").textContent = s.armed || "(no startup line yet)";
     $("s-pid").textContent = s.pid || "(not running)";
     $("s-pid").className = s.pid ? "mono ok" : "mono err";
@@ -330,11 +347,15 @@ function save() {
   setBusy(true);
   $("save-result").textContent = "Applying...";
   $("save-result").className = "hint";
+  var sent = DIRTY.conn;
   ksuExec(cmd).then(function (r) {
     var s = parseKV(r.stdout);
     if (r.errno === 0 && s.ok === "1") {
-      $("save-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
-      $("save-result").className = "hint ok";
+      if (DIRTY.conn === sent) {            /* not edited while applying */
+        DIRTY.conn = 0;
+        $("save-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
+        $("save-result").className = "hint ok";
+      }
       if (typeof ksu !== "undefined" && ksu.toast) ksu.toast("Relay restarted");
     } else {
       $("save-result").textContent = "Failed: " + (s.error || r.stderr || ("exit " + r.errno));
@@ -461,8 +482,6 @@ function loadDev(spec) {
     var v = (o.f in map) ? map[o.f] : o.d;
     el.value = (o.k === "bool") ? (v === "1" ? "1" : "0") : v;
   });
-  $("dev-result").textContent = "";
-  $("dev-result").className = "hint";
 }
 
 function devSpec() {
@@ -484,6 +503,7 @@ function resetDev() {
     if (!el) return;
     el.value = (o.k === "bool") ? "0" : o.d;
   });
+  edited("dev");
   $("dev-result").textContent = "Reset to defaults - press Save to apply.";
   $("dev-result").className = "hint";
 }
@@ -500,11 +520,15 @@ function saveDev() {
   setBusy(true);
   $("dev-result").textContent = "Applying...";
   $("dev-result").className = "hint";
+  var sent = DIRTY.dev;
   ksuExec("sh " + MOD + "/webui.sh setdev " + (spec ? "'" + spec + "'" : "-")).then(function (r) {
     var s = parseKV(r.stdout);
     if (r.errno === 0 && s.ok === "1") {
-      $("dev-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
-      $("dev-result").className = "hint ok";
+      if (DIRTY.dev === sent) {             /* not edited while applying */
+        DIRTY.dev = 0;
+        $("dev-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
+        $("dev-result").className = "hint ok";
+      }
       if (typeof ksu !== "undefined" && ksu.toast) ksu.toast("Dev options saved");
     } else {
       $("dev-result").textContent = "Failed: " + (s.error || r.stderr || ("exit " + r.errno));
@@ -575,6 +599,7 @@ function dilAction(verb, busyText, okText) {
   ksuExec("sh " + MOD + "/webui.sh dilcal " + verb).then(function (r) {
     var s = parseKV(r.stdout);
     if (r.errno === 0 && s.ok === "1") {
+      DIRTY.dil = 0;                        /* show the range now in force */
       $("dil-result").textContent = okText;
       $("dil-result").className = "hint ok";
       if (typeof ksu !== "undefined" && ksu.toast) ksu.toast(okText);
@@ -602,7 +627,19 @@ function applyDilValues() {
 document.addEventListener("DOMContentLoaded", function () {
   renderDev();
   $("btn-save").addEventListener("click", save);
-  $("btn-refresh").addEventListener("click", refresh);
+  $("btn-refresh").addEventListener("click", function () {
+    DIRTY.conn = DIRTY.dev = DIRTY.dil = 0;   /* explicit reload drops edits */
+    refresh();
+  });
+  [["conn", ["pc", "port", "tongue", "verbose"]],
+   ["dev", ["dev-card"]],                      /* delegated: built at runtime */
+   ["dil", ["dil-min", "dil-max"]]].forEach(function (g) {
+    g[1].forEach(function (id) {
+      ["input", "change"].forEach(function (type) {
+        $(id).addEventListener(type, function () { edited(g[0]); });
+      });
+    });
+  });
   $("btn-test").addEventListener("click", test);
   $("btn-dev-save").addEventListener("click", saveDev);
   $("btn-dev-reset").addEventListener("click", resetDev);

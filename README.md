@@ -23,6 +23,14 @@ below).
 
 No ALVR. No adb. No terminal.
 
+### v1.4.2
+
+v1.4.2 fixes saving in the KernelSU WebUI. Changing any setting now removes the
+green "Saved" message, so it is clear when a change has not been saved yet, and
+the page's automatic refresh no longer overwrites unsaved changes. Tracking is
+the same as v1.4.1. The page was checked with a simulated browser, not yet on a
+headset. See [release notes](NOTES-v1.4.2.md).
+
 ### v1.4.1
 
 v1.4.1 makes eye tracking responsive again. v1.4.0 corrected the gaze-filter

@@ -17,9 +17,19 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.4.1 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.4.2 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
+
+## v1.4.2
+
+WebUI only; the relay behaves as in v1.4.1.
+
+- Changing any connection, developer or dilation field, or pressing **Reset to
+  defaults**, removes the "Saved" messages.
+- Unsaved changes survive the automatic refresh, Pause/Resume and saving another
+  card. **Refresh** reloads the saved values and drops unsaved changes.
+- The developer options "Saved" message now stays visible after saving.
 
 ## v1.4.1
 
