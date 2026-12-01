@@ -35,14 +35,14 @@ Caveats: broadcast reaches every host on the LAN (a second PC running the module
 - **Un-clamped jaw** — `ue[JawOpen]` overridden from the pre-clamp jaw while the vendor tongue-clamp is active (ported from `RootedLinkFTModule.UpdateJaw`).
 - **Openness** — `1 - clamp(EyesClosed, 0, 1)` per eye. Face indices 12/13 are the **raw** eyes-closed value: the device folds the lid tightener into it later, in its own `EyeWinkPostprocessor`, and our uprobe reads it before that (RE: `results/eye-postprocessing-re.md`). Folding `EyesClosed*Squint` in here as well saturated openness at `closed ≈ 0.8–0.9` and made the lid snap shut over the last ~20% — so it is emitted raw, and the squint travels separately (face 28/29 → `UE_EyeSquintLeft/Right`).
 - **Pupil** — per eye, smoothed, with a drift-based fallback. The probe's 4 detections are **idx 0/1 = left, 2/3 = right** (confirmed on-device by winking each eye: the closed lid collapses that eye's detections to ~1 mm while the other stays ~4 mm, and the closed eye's detections keep arriving). Each eye's largest candidate is taken (a lid occludes → a smaller fit) and low-pass filtered (`PUPIL_SMOOTH_MS = 350`, because one eye alone is noisier than the two-eye average). A wink is spotted by the eyes disagreeing (hysteresis + a shut lid confirming a collapse); the **open eye then drives the value as its drift from the last both-eyes-open pair average**, so dropping one lid neither *steps* the dilation nor injects that eye's noise. Only a full blink holds (last good value, never 0). The dilation envelope (min/max pupil) is what VRCFT normalizes against — the ALVR module feeds it our window every frame — so it grows **only** from frames where both eyes read cleanly and **both lids are clearly open** (`PUPIL_WINDOW_OPEN = 0.8`), and a new extreme must persist `PUPIL_WINDOW_DWELL_MS (300)` before it is committed. A squint, a blink or bad data (headset briefly off) can therefore no longer widen the window and flatten the whole dilation range. The emitted window is forced to strictly contain the emitted pupil. Tuning: `--pupil-dilation-gain` (raise toward 1.0 for the full range), `--pupil-smooth-ms`, `--pupil-max-jump` (per-eye jump that counts as occlusion), `--pupil-relock-ms` (forget an eye after this long with no reading), `--pupil-open-gate` (per-eye lid threshold), `--pupil-min-conf`.
-- **Gaze** — per-eye `yaw = atan2(x,z)`, `pitch = atan2(-yDown,z)` from the host DNN direction (`0x4be378`), then conditioned with a per-eye One Euro filter (`GAZE_BETA = 0.01`, `GAZE_DCUT = 1.0 Hz`).
+- **Gaze** — per-eye `yaw = atan2(x,z)`, `pitch = atan2(-yDown,z)` from the host DNN direction (`0x4be378`), then conditioned with a per-eye One Euro filter (`GAZE_BETA = 2.0`, `GAZE_DCUT = 4.0 Hz`).
 
   **Whether a direction is trusted** is decided per eye from the lid *and* the pupil, because neither alone works. The device's face model collapses `eyes_closed` to 1.0 as a function of gaze **pitch** — looking down only ~11–23° already reports openness `0.00` — so an openness-only gate froze clean gaze on 48–84% of look-down frames (the "tracking freezes when I look down" report). Pupil size alone fails the other way: a bright scene legitimately constricts it. Combined, with the pupil test **relative to that eye's own recent size** so brightness cancels:
 
   - `open < GAZE_BLINK_SHUT (0.15)` **and** `pitch > GAZE_PITCH_GUARD (-20°)` → a real blink → **frozen**;
   - `open < GAZE_LID_LOW (0.70)` **and** `pupil < GAZE_PUPIL_RATIO (0.55) ×` that eye's P90 pupil over the last 60 s (seeded only from frames whose lid is clearly open, so a squint cannot poison it) → the pupil is occluded → **frozen**;
-  - `open < GAZE_SOFT_OPEN (0.75)` **and** `pitch > guard` → the lid is narrowed but the pupil still looks normal, which the pupil test cannot see: **smooth much harder** (`GAZE_SOFT_FMIN = 0.35 Hz`) rather than freeze, so a droopy or badly-fitted baseline cannot lock the gaze up;
-  - otherwise → normal cutoff `GAZE_FMIN = 1.5 Hz`.
+  - `open < GAZE_SOFT_OPEN (0.75)` **and** `pitch > guard` → the lid is narrowed but the pupil still looks normal, which the pupil test cannot see: **smooth much harder** (`GAZE_SOFT_FMIN = 1.0 Hz`, `GAZE_SOFT_BETA = 0.5`) rather than freeze, so a droopy or badly-fitted baseline cannot lock the gaze up;
+  - otherwise → normal cutoff `GAZE_FMIN = 4.0 Hz`.
 
   The pitch guard keeps the blink test and soft band off during deep look-down,
   where low openness can be face-model pitch contamination rather than a closed
@@ -57,11 +57,14 @@ Caveats: broadcast reaches every host on the LAN (a second PC running the module
   **v1.4.0 corrects a time-unit bug:** earlier builds supplied milliseconds to
   the Hz-based One Euro equations, effectively passing noisy samples through.
   With seconds, the documented cutoffs now introduce real smoothing and latency.
-  The existing defaults are retained rather than silently retuned; the stronger
-  narrowed-lid smoothing is not yet perceptually validated on a headset.
+  v1.4.1 retuned the defaults for the real units, added blink-onset rollback
+  (`--gaze-blink-rollback-ms`) and a cross-eye limit around blinks and squints
+  (`--gaze-max-converge`, `--gaze-max-diverge`, `--gaze-verg-window-ms`). These
+  are not yet validated on a headset.
   Tuning: `--gaze-lid-low`, `--gaze-pupil-ratio`, `--gaze-soft-open` (keep below
   resting openness or gaze can be persistently slow), `--gaze-soft-fmin`,
-  `--gaze-smooth-fmin`, `--gaze-smooth-beta`, `--gaze-smooth-dcut`.
+  `--gaze-soft-beta`, `--gaze-smooth-fmin`, `--gaze-smooth-beta`,
+  `--gaze-smooth-dcut`.
   `--gaze-hold-open` remains accepted and ignored for older option files.
 
   Filtering advances only for a new sample from that eye, using its own time

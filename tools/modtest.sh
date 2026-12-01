@@ -323,6 +323,43 @@ chmod +x "$W/bin/ip"
 out=$(sh "$W/module/webui.sh" status 2>&1)
 echo "$out" | grep -q "^paused=1$" && ok "status reports paused=1" || bad "status output: $out"
 
+# ---- saving settings and pause ----
+# saving while paused stores the settings without ending the pause
+printf '1\n' > "$W/module/paused"
+rm -f "$W/action_called" "$W/running"
+out=$(sh "$W/module/webui.sh" set 10.0.0.5 41463 1 0 2>&1); rc=$?
+expect "set while paused exit 0" "0" "$rc"
+echo "$out" | grep -q "^paused=1$" && ok "set reports the pause" || bad "set output: $out"
+expect "set while paused stores the address" "10.0.0.5" "$(cat "$W/module/pc" 2>/dev/null)"
+out=$(sh "$W/module/webui.sh" setdev "--tx-hz=50" 2>&1); rc=$?
+expect "setdev while paused exit 0" "0" "$rc"
+expect "setdev while paused stores the option" "--tx-hz 50" "$(cat "$W/module/devopts" 2>/dev/null)"
+[ -f "$W/action_called" ] && bad "saving while paused started the relay" || ok "saving while paused starts nothing"
+[ -f "$W/module/paused" ] && ok "pause survives saving" || bad "saving cleared the pause"
+
+rm -f "$W/module/paused"
+out=$(sh "$W/module/webui.sh" set 10.0.0.6 41463 1 0 2>&1)
+[ -f "$W/action_called" ] && ok "set restarts the relay when not paused" || bad "set did not restart: $out"
+
+# a rejected port must not leave a half-saved connection
+for p in 99999 0 abc 99999999999999999999; do
+  out=$(sh "$W/module/webui.sh" set 10.0.0.9 "$p" 1 0 2>&1); rc=$?
+  expect "set refuses port $p" "2" "$rc"
+done
+expect "refused port left the address alone" "10.0.0.6" "$(cat "$W/module/pc" 2>/dev/null)"
+expect "refused port left the port alone" "41463" "$(cat "$W/module/port" 2>/dev/null)"
+rm -f "$W/module/pc" "$W/module/port" "$W/module/devopts" "$W/module/tongue"
+
+# Action and boot both end a pause
+for s in action.sh service.sh; do
+  B="$ROOT/boot"; rm -rf "$B"; mkdir -p "$B"
+  sed 's/^sleep 8$/:/' "$MOD/$s" > "$B/$s"
+  printf '#!/usr/bin/env sh\n[ -f "%s/paused" ] || touch "%s/started"\n' "$B" "$B" > "$B/supervise.sh"
+  : > "$B/paused"
+  sh "$B/$s" >/dev/null 2>&1
+  [ -f "$B/started" ] && [ ! -f "$B/paused" ] && ok "$s clears the pause, then starts" || bad "$s left the pause in place"
+done
+
 # ---- dilation range lock/unlock/reset (v1.3.10) ----
 rm -f "$W/module/paused"
 

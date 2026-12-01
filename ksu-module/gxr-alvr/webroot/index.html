@@ -327,6 +327,11 @@ function validIP(v) {
   return v.split(".").every(function (p) { return Number(p) <= 255; });
 }
 
+function savedText(s) {
+  if (s.paused === "1") return "Saved. Tracking is paused; this applies when you press Resume.";
+  return "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
+}
+
 function save() {
   if (BUSY) return;
   var pc = $("pc").value.trim();
@@ -353,10 +358,10 @@ function save() {
     if (r.errno === 0 && s.ok === "1") {
       if (DIRTY.conn === sent) {            /* not edited while applying */
         DIRTY.conn = 0;
-        $("save-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
+        $("save-result").textContent = savedText(s);
         $("save-result").className = "hint ok";
       }
-      if (typeof ksu !== "undefined" && ksu.toast) ksu.toast("Relay restarted");
+      if (typeof ksu !== "undefined" && ksu.toast) ksu.toast(s.paused === "1" ? "Saved (paused)" : "Relay restarted");
     } else {
       $("save-result").textContent = "Failed: " + (s.error || r.stderr || ("exit " + r.errno));
       $("save-result").className = "hint err";
@@ -386,7 +391,7 @@ function test() {
       $("test-result").textContent = pc + " did not answer a ping (may still work - a PC can block ICMP).";
       $("test-result").className = "hint warn";
     }
-    setBusy(false);
+    refresh();          /* re-enables only the buttons that apply right now */
   });
 }
 
@@ -470,11 +475,20 @@ function renderDev() {
   fillDev("dev-adv-list", DEVOPTS_ADV);
 }
 
+/* Saved options that have no field here (added by hand). Saving keeps them;
+   "Reset to defaults" drops them. */
+var DEV_EXTRA = [];
+
 function loadDev(spec) {
   var map = {};
   (spec || "").split(";").forEach(function (kv) {
     var i = kv.indexOf("=");
     if (i > 0) map[kv.slice(0, i)] = kv.slice(i + 1);
+  });
+  DEV_EXTRA = Object.keys(map).filter(function (f) {
+    return !ALL_DEV.some(function (o) { return o.f === f; });
+  }).map(function (f) { return f + "=" + map[f]; }).filter(function (kv) {
+    return /^--[a-z0-9-]+=[A-Za-z0-9._,:\/+-]+$/.test(kv);
   });
   ALL_DEV.forEach(function (o) {
     var el = devEl(o.f);
@@ -494,10 +508,11 @@ function devSpec() {
     if (v === "" || v === o.d) return;                 /* blank or default -> omit */
     parts.push(o.f + "=" + v);
   });
-  return parts.join(";");
+  return parts.concat(DEV_EXTRA).join(";");
 }
 
 function resetDev() {
+  DEV_EXTRA = [];
   ALL_DEV.forEach(function (o) {
     var el = devEl(o.f);
     if (!el) return;
@@ -526,7 +541,7 @@ function saveDev() {
     if (r.errno === 0 && s.ok === "1") {
       if (DIRTY.dev === sent) {             /* not edited while applying */
         DIRTY.dev = 0;
-        $("dev-result").textContent = "Saved. Relay restarted" + (s.pid ? " (pid " + s.pid + ")." : ".");
+        $("dev-result").textContent = savedText(s);
         $("dev-result").className = "hint ok";
       }
       if (typeof ksu !== "undefined" && ksu.toast) ksu.toast("Dev options saved");

@@ -5,7 +5,7 @@ Source baseline: commit `1655258`, relay v1.3.14. The owner reports the separate
 freeze mitigation works; this investigation does not revisit that issue.
 
 This is the historical v1.3.14 investigation. Its proposed fixes were later
-implemented in v1.4.0; see `../NOTES-v1.4.0.md` for the changes and verification.
+implemented in v1.4.0; see commit `4d4dea8` for the changes.
 
 ## Primary finding: filter time units are wrong
 

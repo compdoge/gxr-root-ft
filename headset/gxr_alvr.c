@@ -63,7 +63,7 @@
 
 /* Reported in the startup log and by --version, so the running build is always
    identifiable (avoids "is the new binary actually live?" confusion). */
-#define GXR_VERSION "1.4.2"
+#define GXR_VERSION "1.4.3"
 
 #define TRACE "/sys/kernel/tracing"
 /* Per-CPU trace ring buffer. About 330 events/s can be roughly 20 KB/s of

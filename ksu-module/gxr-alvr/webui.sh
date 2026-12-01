@@ -25,6 +25,20 @@ numval() {
   awk -v a="$1" 'BEGIN { if (a + 0 <= 0 || a + 0 > 100) exit 1; printf "%.3f", a + 0 }'
 }
 
+# Restart the relay so saved settings take effect. While paused they are only
+# stored: saving must not end a pause, so they apply on Resume.
+apply_saved() {
+  if [ -f "$PAUSED" ]; then
+    echo "ok=1"
+    echo "paused=1"
+  else
+    sh "$MODDIR/action.sh" >/dev/null 2>&1
+    sleep 1
+    echo "ok=1"
+    echo "pid=$(pidof gxr_alvr 2>/dev/null)"
+  fi
+}
+
 case "$1" in
   status)
     echo "pc=$(readval pc)"
@@ -47,23 +61,24 @@ case "$1" in
   set)
     # set <pc|-|auto> <port> <tongue 0|1> <verbose 0|1>
     PC="$2"; PORT="$3"; TONGUE="$4"; VERB="$5"
+    # Check everything before writing anything.
     case "$PC" in
-      ""|-|auto) rm -f "$MODDIR/pc" 2>/dev/null ;;
+      ""|-|auto) ;;
       *[!0-9.]*) echo "error=invalid PC address"; exit 2 ;;
-      *) printf '%s\n' "$PC" > "$MODDIR/pc" ;;
     esac
     case "$PORT" in
       ""|*[!0-9]*) echo "error=invalid port"; exit 2 ;;
-      *) if [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; then
-           printf '%s\n' "$PORT" > "$MODDIR/port"
+      *) if [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; then :
          else echo "error=invalid port"; exit 2; fi ;;
     esac
+    case "$PC" in
+      ""|-|auto) rm -f "$MODDIR/pc" 2>/dev/null ;;
+      *) printf '%s\n' "$PC" > "$MODDIR/pc" ;;
+    esac
+    printf '%s\n' "$PORT" > "$MODDIR/port"
     if [ "$TONGUE" = "1" ]; then rm -f "$MODDIR/tongue" 2>/dev/null; else printf '0\n' > "$MODDIR/tongue"; fi
     if [ "$VERB" = "1" ]; then : > "$MODDIR/verbose"; else rm -f "$MODDIR/verbose" 2>/dev/null; fi
-    sh "$MODDIR/action.sh" >/dev/null 2>&1
-    sleep 1
-    echo "ok=1"
-    echo "pid=$(pidof gxr_alvr 2>/dev/null)"
+    apply_saved
     ;;
   setdev)
     # setdev <--flag=value;--flag=value | ->  -> write devopts (validated) + restart
@@ -78,10 +93,7 @@ case "$1" in
       if [ -n "$BAD" ]; then echo "error=bad dev option: $BAD"; exit 2; fi
       printf '%s\n' "$SPEC" | tr ';' '\n' | sed 's/=/ /' > "$MODDIR/devopts"
     fi
-    sh "$MODDIR/action.sh" >/dev/null 2>&1
-    sleep 1
-    echo "ok=1"
-    echo "pid=$(pidof gxr_alvr 2>/dev/null)"
+    apply_saved
     ;;
   dilcal)
     # dilcal lock|unlock|reset|set <min> <max>

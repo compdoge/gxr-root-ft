@@ -7,4 +7,7 @@
 # "restart the relay now" button. See supervise.sh.
 MODDIR=${0%/*}
 
+# An explicit start ends a WebUI pause.
+rm -f "$MODDIR/paused" 2>/dev/null
+
 sh "$MODDIR/supervise.sh"

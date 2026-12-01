@@ -1,6 +1,6 @@
 id=gxr-alvr
 name=Galaxy XR Face & Eye Tracking
-version=v1.4.2
-versionCode=38
+version=v1.4.3
+versionCode=39
 author=komp
 description=Streams Galaxy XR face and per-eye tracking to VRCFaceTracking on your PC for VRChat. Requires the VRCFT-ALVR-UE module, not ALVR. Broadcasts on UDP 41463 by default; use the KernelSU WebUI to set a PC IP, pause tracking, or tune gaze.

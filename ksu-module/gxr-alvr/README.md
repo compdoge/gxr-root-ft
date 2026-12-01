@@ -17,9 +17,20 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.4.2 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.4.3 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
+
+## v1.4.3
+
+Module scripts and WebUI only; the relay behaves as in v1.4.1.
+
+- Saving settings while paused stores them without starting the relay.
+- The **Action** button and a reboot end a pause, so the page no longer says
+  "paused" while the relay is running.
+- **Test** no longer re-enables buttons that do not apply.
+- Developer options **Save** keeps options that have no field on the page.
+- An invalid port is rejected before anything is saved.
 
 ## v1.4.2
 
@@ -47,8 +58,7 @@ movement, and about 1 s in the narrowed-lid band. v1.4.1 changes:
   eyes are never limited.
 - `--gaze-reopen-ms` (default 0, off) is experimental.
 
-Options you saved yourself in the WebUI still override these defaults. See
-`NOTES-v1.4.1.md` in the repo.
+Options you saved yourself in the WebUI still override these defaults.
 
 ## v1.4.0
 
@@ -91,7 +101,7 @@ Every setting is an optional file in the module directory. All of them are
 | `dev` | opt-in dev override: prefer a binary at `/data/local/tmp/gxr_alvr` (see Dev mode). |
 | `dilmin`, `dilmax` | the learned pupil-dilation range, in our internal scale. Written by the relay as it learns, read back as the starting range on the next start. See **The dilation range**. |
 | `dillock` | marker: freezes `dilmin`/`dilmax`. Written by the WebUI **Lock** button, removed by **Unlock**. |
-| `paused` | marker: written by the WebUI **Pause** button, cleared by **Resume**. A reboot starts the relay regardless. |
+| `paused` | marker: written by the WebUI **Pause** button, cleared by **Resume**, the **Action** button or a reboot. |
 
 By hand (root):
 
@@ -222,7 +232,8 @@ The status card has three buttons:
   `gxr-alvr-install-log.txt`), overwriting the older copies rather than piling up
   files.
 
-A pause lasts until **Resume** or a reboot (a reboot always starts the relay).
+A pause lasts until **Resume**, the **Action** button or a reboot. Saving
+settings while paused stores them without starting the relay.
 
 ## Monitor / A-B (optional)
 

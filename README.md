@@ -23,13 +23,21 @@ below).
 
 No ALVR. No adb. No terminal.
 
+### v1.4.3
+
+v1.4.3 fixes pause handling: saving settings no longer restarts a paused relay,
+and the **Action** button or a reboot now properly ends a pause. It also fixes
+smaller WebUI issues. Tracking is the same as v1.4.1. These changes passed
+offline checks and have not yet been tried on a headset. See
+[release notes](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.3).
+
 ### v1.4.2
 
 v1.4.2 fixes saving in the KernelSU WebUI. Changing any setting now removes the
 green "Saved" message, so it is clear when a change has not been saved yet, and
 the page's automatic refresh no longer overwrites unsaved changes. Tracking is
 the same as v1.4.1. The page was checked with a simulated browser, not yet on a
-headset. See [release notes](NOTES-v1.4.2.md).
+headset. See [release notes](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.2).
 
 ### v1.4.1
 
@@ -41,7 +49,8 @@ now hold the gaze from just before the eyelid started to close, so the eyes no
 longer freeze cross-eyed. During blinks and squints there is also a cross-eye
 limit; with open eyes, crossing your eyes on purpose is not limited. The offline
 suite passes 142 checks. These changes have not yet been validated on a headset.
-See [release notes](NOTES-v1.4.1.md) ([v1.4.0](NOTES-v1.4.0.md)).
+See [release notes](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.1)
+([v1.4.0](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.0)).
 
 
 ## Install (normal user)
