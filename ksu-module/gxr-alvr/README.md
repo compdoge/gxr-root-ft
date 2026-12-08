@@ -3,11 +3,15 @@
 Ships the headset-side sender `gxr_alvr` and starts it as root at boot. It reads
 the Galaxy XR perception host through read-only ftrace uprobes and streams the
 full face/eye parameter set to the PC on **UDP 41463**, for the VRCFaceTracking
-module [`compdoge/VRCFT-ALVR-UE`](https://github.com/compdoge/VRCFT-ALVR-UE).
+module **Galaxy XR Root Face Tracking**
+([`compdoge/VRCFT-GalaxyXR-Root-FT`](https://github.com/compdoge/VRCFT-GalaxyXR-Root-FT)).
+The older `VRCFT-ALVR-UE` "ALVR Module" also still works, but keep only one of
+the two installed: both listen on UDP 41463.
 
 > **ALVR is NOT required.** Neither this module nor the PC side needs the ALVR
-> streamer, the ALVR app, or any ALVR setup. "ALVR" is in the module id only
-> because we reuse ALVR's `UniExpr` packet *format*.
+> streamer, the ALVR app, or any ALVR setup. "alvr" stays in the module id
+> (`gxr-alvr`) only so existing installs update in place and keep their
+> settings.
 
 **Install:** the zip goes into the KernelSU Manager, then **reboot** (installing
 alone does not restart the relay). The PC-side module, the full walkthrough and
@@ -17,9 +21,17 @@ trackers/streaming stutter - are in the
 
 The relay reports its own build in the `armed` log line, so after installing a
 build check that it matches the module version shown by the Manager (for example
-`v1.4.3 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
+`v1.4.4 armed`). A mismatch means the zip carried an older `gxr_alvr` binary.
 
 The rest of this file is reference.
+
+## v1.4.4
+
+Text only; the relay behaves as in v1.4.3 (version stamp aside).
+
+- The module description, install messages and WebUI subtitle now name the PC
+  module **Galaxy XR Root Face Tracking** instead of VRCFT-ALVR-UE.
+- Release files are named `gxr-root-ft-vX.Y.Z.zip`.
 
 ## v1.4.3
 

@@ -1,8 +1,8 @@
-# gxr_alvr, headset sender for the VRCFT-ALVR-UE module
+# gxr_alvr, headset sender for the Galaxy XR Root Face Tracking VRCFT module
 
-Uses the **ALVR VRCFT wire format**, so the PC receiver is the ALVR VRCFT module (`github.com/compdoge/VRCFT-ALVR-UE`) using its `UniExpr` record.
+Uses the `UniExpr` record of the ALVR VRCFT wire format. The PC receiver is the **Galaxy XR Root Face Tracking** VRCFT module (`github.com/compdoge/VRCFT-GalaxyXR-Root-FT`, `UniExprPacket.cs`). The older ALVR VRCFT module fork (`github.com/compdoge/VRCFT-ALVR-UE`) parses the same record and still works.
 
-## Wire format (as parsed by `ALVRModule.ALVRModule.cs`)
+## Wire format (as parsed by `GalaxyXRRootFT/UniExprPacket.cs`; same as `ALVRModule.ALVRModule.cs`)
 
 - One **UDP datagram to port 41463** (`0xA1F7`), default.
 - Datagram = concatenated records. Each record = **8-byte ASCII prefix** (NUL-padded) + little-endian `float32`s.

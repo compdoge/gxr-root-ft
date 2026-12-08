@@ -42,5 +42,5 @@ KLOG=/data/local/tmp/gxr_alvr_install.log
 } >> "$KLOG" 2>&1
 ui_print "- gxr-alvr: Galaxy XR face tracking relay installed"
 ui_print "  reboot to activate this version (KernelSU modules load at boot)"
-ui_print "  target: auto (LAN broadcast) -> VRCFT-ALVR module on UDP 41463"
+ui_print "  target: auto (LAN broadcast) -> PC VRCFT module 'Galaxy XR Root Face Tracking' on UDP 41463"
 ui_print "  set the PC's IP from the Manager: tap WebUI on this module"

@@ -1,14 +1,14 @@
 // gxr_alvr.c - Galaxy XR perception -> ALVR "UniExpr" sender (root).
 //
-// Output uses the ALVR VRCFT wire format that the VRCFT-ALVR-UE module
-// understands:
+// Output uses the ALVR VRCFT wire format (UniExpr record), received on the PC by
+// the Galaxy XR Root Face Tracking VRCFT module (and the older VRCFT-ALVR-UE):
 //   UDP to <pc>:41463, one datagram = one record:
 //     "UniExpr\0" + 88 float UE weights + 11-float eye tail   (99 floats = 396 B)
 //
 // Destination: pass --pc <ip> (or a comma-separated list) for fixed unicast
 // target(s), or omit it to auto-connect. In auto mode the sender sends to the
 // directed broadcast of EVERY up, broadcast-capable IPv4 interface plus the
-// limited broadcast 255.255.255.255. The stock VRCFT-ALVR module binds
+// limited broadcast 255.255.255.255. The PC VRCFT module binds
 // 0.0.0.0:41463, so it receives that with no PC-side change and no
 // configuration. Fanning out to a couple of destinations covers multi-interface
 // hosts and routers that filter one form of broadcast. The set is re-resolved
@@ -63,7 +63,7 @@
 
 /* Reported in the startup log and by --version, so the running build is always
    identifiable (avoids "is the new binary actually live?" confusion). */
-#define GXR_VERSION "1.4.3"
+#define GXR_VERSION "1.4.4"
 
 #define TRACE "/sys/kernel/tracing"
 /* Per-CPU trace ring buffer. About 330 events/s can be roughly 20 KB/s of

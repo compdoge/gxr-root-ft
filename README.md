@@ -5,13 +5,19 @@ complete face/eye parameter set to a PC running **VRCFaceTracking**, so your
 avatar's face and eyes follow yours.
 
 This repo is the **headset side** - the sender and the KernelSU module that runs
-it at boot. The PC side is a separate VRCFaceTracking module (installed in step 2
-below).
+it at boot. The PC side is the VRCFaceTracking module
+**[Galaxy XR Root Face Tracking](https://github.com/compdoge/VRCFT-GalaxyXR-Root-FT)**
+(installed in step 2 below).
 
 > ### ALVR is NOT required
-> You do **not** need the ALVR streamer, the ALVR app, or any ALVR setup.
-> "ALVR" appears in these names only because we reuse ALVR's `UniExpr` packet
-> *format*. No ALVR software is involved.
+> You do **not** need ALVR, Steam Link or any other streamer for face tracking.
+> The headset talks directly to the PC module over your local network.
+>
+> **Upgrading from the old "ALVR Module" (VRCFT-ALVR-UE)?** Replace it with
+> Galaxy XR Root Face Tracking (step 2). The old module still works, but both
+> use UDP 41463, so keep only one installed. Some internal names (module id
+> `gxr-alvr`, binary `gxr_alvr`) keep "alvr" so existing installs update in
+> place and keep their settings.
 
 ## What you need
 
@@ -22,6 +28,15 @@ below).
 - Headset and PC on the **same Wi-Fi / LAN**.
 
 No ALVR. No adb. No terminal.
+
+### v1.4.4
+
+v1.4.4 points to the new PC module, **Galaxy XR Root Face Tracking**, which
+replaces the old "ALVR Module". Only names and text changed: the module
+description, install messages and WebUI subtitle. Tracking and the wire format
+are the same as v1.4.3, so the old PC module also still works. Release files are
+now named `gxr-root-ft-vX.Y.Z.zip`. See
+[release notes](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.4).
 
 ### v1.4.3
 
@@ -57,17 +72,21 @@ See [release notes](https://github.com/compdoge/gxr-root-ft/releases/tag/v1.4.1)
 
 Two installs, one per machine. Nothing to configure afterwards.
 
-1. **Headset - install the KernelSU module.** Download `gxr-alvr-vX.Y.Z.zip` from
-   the **Releases** page, install it in the KernelSU Manager, then **reboot**.
-   The sender starts by itself at boot. (Installing on its own does not restart
-   the relay - the reboot is what starts it.)
-2. **PC - install the VRCFaceTracking module.** Download `ALVRModule.zip` from the
-   [VRCFT module's latest release](https://github.com/compdoge/VRCFT-ALVR-UE/releases/latest),
-   unzip it, and copy **`ALVRModule.dll`** into
-   `%APPDATA%\VRCFaceTracking\CustomLibs` (paste that path into the Explorer
-   address bar). Restart VRCFaceTracking and check that **ALVR Module** is listed
-   and enabled. It shows up as *ALVR Module* - that is the face-tracking module,
-   **not** the ALVR streamer.
+1. **Headset - install the KernelSU module.** Download `gxr-root-ft-vX.Y.Z.zip`
+   from the **Releases** page (releases up to v1.4.3 are named
+   `gxr-alvr-vX.Y.Z.zip`), install it in the KernelSU Manager, then reboot when
+   the Manager asks (its **soft reboot** is enough). The sender starts by itself
+   at boot. (Installing on its own does not restart the relay - the reboot is
+   what starts it.) In the Manager it is listed as **Galaxy XR Face & Eye
+   Tracking**.
+2. **PC - install the VRCFaceTracking module.** Download
+   `GalaxyXRRootFT-vX.Y.Z.zip` from the
+   [Galaxy XR Root Face Tracking latest release](https://github.com/compdoge/VRCFT-GalaxyXR-Root-FT/releases/latest).
+   In VRCFaceTracking open **Module Registry**, click **Install from .zip** and
+   pick the ZIP - no unzipping. If you had the old **ALVR Module** installed,
+   uninstall it (or delete `ALVRModule.dll` from
+   `%APPDATA%\VRCFaceTracking\CustomLibs`) and restart VRCFaceTracking. Check
+   that **Galaxy XR Root Face Tracking** is listed and active.
 3. **Play.** Launch VRChat with face tracking enabled. There is **no PC IP to
    type**: the headset finds the PC by broadcasting.
 
@@ -77,6 +96,9 @@ Two installs, one per machine. Nothing to configure afterwards.
 - **Nothing arrives, or it worked and then stopped.** Check the inbox is open:
   Windows Firewall must allow inbound **UDP 41463** for VRCFaceTracking, and the
   headset and PC must be on the same network.
+- **VRCFaceTracking log says "Cannot listen on UDP 41463".** The old ALVR Module
+  (or another program) already uses the port. Uninstall it and restart
+  VRCFaceTracking.
 - **Auto-connect is flaky.** Some access points filter broadcast, and a PC on
   another subnet will never hear it. Pin the PC's IP to switch to unicast ->
   [Set a custom PC IP](#set-a-custom-pc-ip).
@@ -178,8 +200,10 @@ The 88 weights are indexed by VRCFaceTracking's `UnifiedExpressions` (`Max = 88`
 The eye tail, in order:
 `Version, LOpen, ROpen, LPupil, RPupil, MinDil, MaxDil, LPitch, LYaw, RPitch, RYaw`.
 
-Read `headset/ALVR-SENDER.md` for the signal notes, and the VRCFT-ALVR-UE module
-for the receiving side.
+Read `headset/ALVR-SENDER.md` for the signal notes, and
+[VRCFT-GalaxyXR-Root-FT](https://github.com/compdoge/VRCFT-GalaxyXR-Root-FT)
+for the receiving side. The format is the `UniExpr` record of the older
+VRCFT-ALVR-UE module, unchanged, so both PC modules accept it.
 
 ### Build the sender
 
@@ -197,9 +221,9 @@ root):
 
 ```sh
 cp headset/gxr_alvr ksu-module/gxr-alvr/gxr_alvr
-python tools/make_module_zip.py ksu-module/gxr-alvr gxr-alvr.zip   # any OS
+python tools/make_module_zip.py ksu-module/gxr-alvr gxr-root-ft-vX.Y.Z.zip   # any OS
 # or, on Linux/macOS:
-( cd ksu-module/gxr-alvr && zip -r ../gxr-alvr.zip . )
+( cd ksu-module/gxr-alvr && zip -r ../../gxr-root-ft-vX.Y.Z.zip . )
 ```
 
 **Entry names must use forward slashes.** KernelSU extracts the zip on Linux, so a
